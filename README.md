@@ -4,19 +4,35 @@
 
 识别器会先数暗手，以跳过确认无副露的座位；副露组数相同时检查已知牌块和叠牌。当前决策已确认后，短暂遮挡时保留建议，观察到下一次决策再更新。开局进入全屏桌面后即可同步。
 
-## 在现有电脑上运行
+## 取齐源码
 
-默认目录约定如下。
+```bash
+git clone --recurse-submodules https://github.com/zhangmai19/maisoul.git
+```
 
-| 目录 | 内容 |
-| --- | --- |
-| `D:\maisoul` | 本仓库 |
-| `D:\majlearn` | 已有的私有截图、标注和校准数据 |
-| `D:\konten-dojo` | 本地 Mortal-S42 环境及模型权重 |
-| `D:\majlearn\mahjongsoul-WhatShould-I-Play` | 已安装的 Windows 窗口采集环境 |
+已有 Git 检出可以在仓库内运行 `git submodule update --init --recursive`。启动器首次发现源码缺失时也会运行这条命令。两个上游通过 Git 子模块锁定版本：
 
-1. 在 Windows 准备 Edge、WSL Ubuntu，以及两个依赖项目。按 [Konten Dojo](https://github.com/iqichen/konten-dojo) 的说明准备 Windows `.venv` 和模型权重；按 [窗口采集项目](https://github.com/mugendainayumeatono/mahjongsoul-WhatShould-I-Play) 的说明准备 Windows `.venv`。本项目复用它们的本地 API，测试时的版本分别为 `a300a4a` 和 `387d586`。
-2. 在 WSL 准备 Tesseract 和 Python 依赖。若已经安装，可使用对应环境的 Python 3。
+| 仓库内路径 | 上游 | 固定版本 |
+| --- | --- | --- |
+| `vendor/konten-dojo` | [Konten Dojo](https://github.com/iqichen/konten-dojo) | `a300a4a` |
+| `vendor/mahjongsoul-capture` | [Mahjong Soul 窗口采集](https://github.com/mugendainayumeatono/mahjongsoul-WhatShould-I-Play) | `387d586` |
+
+`maisoul` 保存自有源码和两个上游的提交引用。Git 会从原仓库获取上游源码。GitHub 的普通 ZIP 只包含主仓库内容。
+
+## Windows + WSL 运行
+
+1. 准备 Edge、Git、WSL Ubuntu，以及 Windows Python。已经有 `D:\konten-dojo` 和 `D:\majlearn\mahjongsoul-WhatShould-I-Play` 环境时，启动器会复用已有的 `.venv` 和权重，代码从仓库的 `vendor/` 加载。
+2. 新安装时可以在 Windows PowerShell 中准备仓库内的运行环境。Torch 的 GPU 环境及 Mortal-S42 权重按 `vendor/konten-dojo` 的说明准备。
+
+   ```powershell
+   py -3.12 -m venv vendor/konten-dojo/.venv
+   .\vendor\konten-dojo\.venv\Scripts\python.exe -m pip install -r vendor/konten-dojo/requirements.txt
+   py -3.12 -m venv vendor/mahjongsoul-capture/.venv
+   .\vendor\mahjongsoul-capture\.venv\Scripts\python.exe -m pip install -r vendor/mahjongsoul-capture/requirements.txt
+   ```
+
+   将模型权重放到 `vendor/konten-dojo/weights/s42-inference.pth`，或用 `MAISOUL_DOJO` 指向包含 `.venv` 和 `weights` 的现有模型目录。
+3. 在 WSL 准备 Tesseract 和 Python 依赖。
 
    ```bash
    cd /mnt/d/maisoul
@@ -25,10 +41,10 @@
    .venv/bin/python -m pip install -r requirements-wsl.txt
    ```
 
-   助手进 WSL 时优先使用仓库里的 `.venv/bin/python`，其次使用发行版的 `python3`。
-3. 双击 `start-simulation.bat`。用 Edge 按 `F11`，打开四人人机并从起手牌开始。窗口的关闭按钮可结束采集和模型进程。
+   助手优先使用仓库里的 WSL `.venv/bin/python`，其次使用发行版的 `python3`。
+4. 双击 `start-simulation.bat`。用 Edge 按 `F11`，打开四人人机并从起手牌开始。窗口的关闭按钮可结束采集和模型进程。
 
-目录有变化时，在 Windows 命令行设置 `MAISOUL_DATA`、`MAISOUL_DOJO`、`MAISOUL_CAPTURE` 或 `MAISOUL_DISTRO` 后执行启动器。识别和模型推理都在本机完成，各动作百分比表示模型偏好权重。
+在 Windows 命令行可以通过 `MAISOUL_DATA`、`MAISOUL_DOJO`、`MAISOUL_CAPTURE` 和 `MAISOUL_DISTRO` 调整数据目录、两个运行环境和 WSL 发行版。识别和推理在本机完成，各动作百分比表示模型偏好权重。
 
 ## 校准数据
 

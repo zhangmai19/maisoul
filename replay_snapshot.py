@@ -55,9 +55,11 @@ def main():
     parser.add_argument("--round-index", type=int, required=True, help="Exporter round index")
     parser.add_argument("--step", type=int, required=True, help="Inclusive raw replay event step")
     parser.add_argument("--seat", type=int, choices=range(4), help="Override the exported perspective")
-    parser.add_argument("--dojo", type=Path, default=Path(__file__).resolve().parent.parent / "konten-dojo")
+    parser.add_argument("--dojo", type=Path, default=Path(__file__).resolve().parent / "vendor" / "konten-dojo")
     parser.add_argument("--output", type=Path, required=True, help="Write the JSON to a new file")
     args = parser.parse_args()
+    if not (args.dojo / "review_paipu.py").is_file():
+        parser.error("Run git submodule update --init --recursive in maisoul to fetch the replay code.")
     sys.path.insert(0, str(args.dojo))
 
     replay = json.loads(args.replay.read_text(encoding="utf-8-sig"))

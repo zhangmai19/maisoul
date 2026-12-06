@@ -83,13 +83,20 @@ class Simulation:
                 child.terminate()
 
     def run_pipeline(self):
+        dojo_source = self.root / "vendor" / "konten-dojo"
+        capture_source = self.root / "vendor" / "mahjongsoul-capture"
         capture_python = self.capture_root / ".venv" / "Scripts" / "python.exe"
+        weights = self.dojo_root / "weights" / "s42-inference.pth"
         script_root = Path(__file__).resolve().parent
+        if not (dojo_source / "mortal_engine.py").is_file() or not (capture_source / "mahjongsoul_advisor.py").is_file():
+            raise RuntimeError("请在 maisoul 仓库运行 git submodule update --init --recursive")
+        if not weights.is_file():
+            raise RuntimeError(f"缺少 Mortal-S42 权重 · {weights}")
         wsl = shutil.which("wsl.exe")
         if wsl is None or not capture_python.is_file():
             raise RuntimeError("WSL 或窗口采集环境不可用")
         command = [str(capture_python), "-B", "-X", "utf8", str(script_root / "capture_stream.py"),
-                   "--capture-root", str(self.capture_root)]
+                   "--capture-root", str(capture_source)]
         if self.frames:
             command.extend(["--frames", *(str(frame) for frame in self.frames)])
         wsl_command = [wsl, "--distribution", self.distro, "--exec"]
@@ -112,10 +119,10 @@ class Simulation:
                                           wsl_venv if venv_available else "python3", "-u", wsl_script, "--root", wsl_root,
                                           "--references", wsl_data],
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-        sys.path.insert(0, str(self.dojo_root))
+        sys.path.insert(0, str(dojo_source))
         from mortal_engine import MortalModel, TILE_CN, V4PlayerState
 
-        model = MortalModel.get()
+        model = MortalModel(weights_path=str(weights))
         self.publish({"status": "等待牌局画面", "options": []})
         capture = self.spawn(command, stdout=subprocess.PIPE)
         threading.Thread(target=self.capture, args=(capture,), daemon=True).start()
@@ -233,16 +240,16 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
     parser.add_argument("--data-root", type=Path)
-    parser.add_argument("--dojo-root", type=Path)
-    parser.add_argument("--capture-root", type=Path)
+    parser.add_argument("--dojo-root", type=Path, help="Directory containing the model environment and weights")
+    parser.add_argument("--capture-root", type=Path, help="Directory containing the Windows capture environment")
     parser.add_argument("--distro", default="Ubuntu")
     parser.add_argument("--frames", type=Path, nargs="+")
     parser.add_argument("--log", type=Path)
     parser.add_argument("--exit-with-source", action="store_true")
     args = parser.parse_args()
     data = args.data_root or args.root
-    capture = args.capture_root or data / "mahjongsoul-WhatShould-I-Play"
-    dojo = args.dojo_root or args.root.parent / "konten-dojo"
+    capture = args.capture_root or args.root / "vendor" / "mahjongsoul-capture"
+    dojo = args.dojo_root or args.root / "vendor" / "konten-dojo"
     simulation = Simulation(args.root, data, dojo, capture, args.distro, args.frames, args.log)
     root = tk.Tk()
     window = Overlay(root, simulation, args.exit_with_source)

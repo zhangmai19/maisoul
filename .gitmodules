@@ -1,0 +1,6 @@
+[submodule "vendor/konten-dojo"]
+	path = vendor/konten-dojo
+	url = https://github.com/iqichen/konten-dojo.git
+[submodule "vendor/mahjongsoul-capture"]
+	path = vendor/mahjongsoul-capture
+	url = https://github.com/mugendainayumeatono/mahjongsoul-WhatShould-I-Play.git
