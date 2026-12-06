@@ -1,0 +1,36 @@
+# Local replay and calibration data
+/data/
+/live-recognition-sample/
+/konten-dojo/
+/mahjongsoul-WhatShould-I-Play/
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.mp4
+*.npz
+*.pth
+*.pt
+*.onnx
+*.jsonl
+*.log
+*-replay.json
+*-visible-state.json
+*-reading.json
+hand_labels.json
+river_labels.json
+calibration.json
+replay-benchmark.json
+benchmark-report.json
+
+# Environments and local configuration
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+.pytest_cache/
+.mypy_cache/
+.coverage
+.DS_Store
+Thumbs.db

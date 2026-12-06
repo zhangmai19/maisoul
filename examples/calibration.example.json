@@ -1,0 +1,27 @@
+{
+  "room_reference": "bot-room.png",
+  "reaction_reference": "bot-room-with-skip.png",
+  "round_winds": {
+    "东": "east-1.png",
+    "南": "south-3.png"
+  },
+  "numbers": {
+    "kyoku": {
+      "1": ["east-1.png"],
+      "2": ["east-2.png"],
+      "3": ["south-3.png"],
+      "4": ["east-4.png"]
+    },
+    "riichi_sticks": {
+      "0": ["east-1.png"],
+      "2": ["two-riichi-sticks.png"]
+    },
+    "honba": {
+      "0": ["east-1.png"],
+      "1": ["one-honba.png"],
+      "2": ["two-honba.png"]
+    }
+  },
+  "river_labels": "river_labels.json",
+  "extra_tiles": {}
+}
