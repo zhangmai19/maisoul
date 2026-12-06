@@ -10,6 +10,7 @@
 *.mp4
 *.npz
 *.pth
+*.bundle
 *.pt
 *.onnx
 *.jsonl

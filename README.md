@@ -19,6 +19,20 @@ git clone --recurse-submodules https://github.com/zhangmai19/maisoul.git
 
 `maisoul` 保存自有源码和两个上游的提交引用。Git 会从原仓库获取上游源码。GitHub 的普通 ZIP 只包含主仓库内容。
 
+## 上游源码的离线备份
+
+Git 子模块锁定具体提交。上游更新时，当前检出的版本会保持锁定。将完整的 Git 对象备份到本地后，可以在上游不可用时恢复这两个提交。
+
+```bash
+# 从已经初始化的 maisoul 检出制作源码备份
+python3 tools/source_backup.py create /mnt/d/maisoul-backups/source-f6d8eaf
+
+# 在同版本、尚未初始化子模块的 maisoul 检出中离线恢复
+python3 tools/source_backup.py restore /mnt/d/maisoul-backups/source-f6d8eaf
+```
+
+备份目录中有两个 `.bundle` 文件和带 SHA-256 校验的清单。恢复过程使用本地文件协议，并要求备份提交与主仓库锁定的提交一致。日常运行继续使用本地 Python 环境、校准数据和模型权重。
+
 ## Windows + WSL 运行
 
 1. 准备 Edge、Git、WSL Ubuntu，以及 Windows Python。已经有 `D:\konten-dojo` 和 `D:\majlearn\mahjongsoul-WhatShould-I-Play` 环境时，启动器会复用已有的 `.venv` 和权重，代码从仓库的 `vendor/` 加载。
