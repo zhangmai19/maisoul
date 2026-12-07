@@ -1,6 +1,5 @@
 {
-  "room_reference": "bot-room.png",
-  "reaction_reference": "bot-room-with-skip.png",
+  "reaction_reference": "table-with-skip.png",
   "round_winds": {
     "东": "east-1.png",
     "南": "south-3.png"

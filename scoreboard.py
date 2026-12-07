@@ -39,23 +39,30 @@ def prepare_digits(frame, region, rotation, *, wall=False):
     return ImageOps.expand(trimmed.resize((trimmed.width * 4, trimmed.height * 4)), border=20, fill=255)
 
 
-def recognize_digits(digits, tesseract, *, wall=False):
+def ocr_digits(digits, tesseract, *, signed=False, mode="7", alphabet=None):
     if digits is None:
         return None
     buffer = io.BytesIO()
     digits.save(buffer, format="PNG")
-    alphabet = "0123456789" if wall else "0123456789-"
+    if alphabet is None:
+        alphabet = "0123456789-" if signed else "0123456789"
     run = subprocess.run(
-        [tesseract, "stdin", "stdout", "--psm", "7", "-c", f"tessedit_char_whitelist={alphabet}"],
+        [tesseract, "stdin", "stdout", "--psm", mode, "-c", f"tessedit_char_whitelist={alphabet}"],
         input=buffer.getvalue(), check=True, capture_output=True, timeout=10,
     )
-    label = run.stdout.decode("ascii").strip()
+    return run.stdout.decode("ascii").strip()
+
+
+def recognize_digits(digits, tesseract, *, wall=False):
+    label = ocr_digits(digits, tesseract, signed=not wall)
+    if label is None:
+        return None
     magnitude = label.removeprefix("-")
     if not magnitude.isdigit():
         return None
     value = int(label)
     if wall:
-        return value if len(label) == 2 and 0 <= value <= 70 else None
+        return value if len(label) <= 2 and 0 <= value <= 70 else None
     return value if value % 100 == 0 and len(magnitude) <= 6 else None
 
 

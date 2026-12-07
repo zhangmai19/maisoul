@@ -105,9 +105,9 @@ def public_group(strip, seat, kind, tiles, templates):
     faces = [tile.code for tile in tiles]
     if kind == "ankan":
         base = faces[1].removesuffix("r")
-        # A hidden red five's exact position is not visible.
-        hidden = None if base[0] == "5" and base == faces[1] == faces[2] else base
-        return {"type": kind, "tiles": [hidden, faces[1], faces[2], hidden]}
+        # In four-player Mahjong Soul a quad of fives contains one red five.
+        hidden = base + "r" if base[0] == "5" and base == faces[1] == faces[2] else base
+        return {"type": kind, "tiles": [hidden, faces[1], faces[2], base]}
 
     called = next(index for index, tile in enumerate(tiles) if tile.sideways)
     relation = 3 if called == 0 else 1 if called == len(tiles) - 1 else 2

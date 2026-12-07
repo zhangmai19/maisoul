@@ -1,11 +1,11 @@
-"""Always-on-top Mortal advice for the four-player bot-room simulation."""
+"""Always-on-top Mortal advice for four-player mahjong."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import queue
 import shutil
-import struct
 import subprocess
 import sys
 import threading
@@ -13,13 +13,31 @@ import time
 import tkinter as tk
 
 from advice import AdviceSession
+from capture_protocol import HEADER
+from confirmation import Confirmations
+from round_tracker import SEATS
+from snapshot_advice import snapshot_discards, snapshot_reactions
 from windows_overlay import configure_overlay
 
-HEADER = struct.Struct("<IQ")
 DARK = "#15202c"
 MUTED = "#b3c2cc"
 WHITE = "#f4f7fa"
 GOLD = "#ffca70"
+SEAT_NAMES = {"right": "下家", "across": "对家", "left": "上家"}
+
+
+def events_for_decision(history):
+    index = len(history) - 1
+    while index >= 0 and history[index]["type"] in {"reach_accepted", "dora"}:
+        index -= 1
+    if index < 0 or index == len(history) - 1:
+        return history
+    action, markers = history[index], history[index + 1:]
+    if action["type"] in {"tsumo", "chi", "pon"} and action.get("actor") == 0:
+        return history[:index] + markers + (action,)
+    if action["type"] == "dahai" and all(mark.get("actor") != action["actor"] for mark in markers):
+        return history[:index] + markers + (action,)
+    return history
 
 
 class Simulation:
@@ -35,6 +53,7 @@ class Simulation:
         self.capture_done = threading.Event()
         self.latest = queue.Queue(maxsize=1)
         self.messages = queue.SimpleQueue()
+        self.answers = queue.SimpleQueue()
         self.children = []
 
     def publish(self, info):
@@ -46,27 +65,65 @@ class Simulation:
     def spawn(self, args, **pipes):
         child = subprocess.Popen(args, creationflags=subprocess.CREATE_NO_WINDOW, **pipes)
         self.children.append(child)
+        if self.stop.is_set():
+            child.terminate()
         return child
 
-    def capture(self, child):
+    def retire(self, child):
+        if child.poll() is None:
+            child.terminate()
+        for stream in (child.stdin, child.stdout):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        child.wait()
+        self.children.remove(child)
+
+    def capture(self, command):
         try:
-            with child.stdout as stream:
-                while not self.stop.is_set() and (header := stream.read(HEADER.size)):
-                    if len(header) != HEADER.size:
-                        break
-                    length, captured = HEADER.unpack(header)
-                    if length > 10 * 1024 * 1024:
-                        break
-                    payload = stream.read(length)
-                    if len(payload) != length:
-                        break
-                    try:
-                        self.latest.get_nowait()
-                    except queue.Empty:
-                        pass
-                    self.latest.put_nowait((captured, header + payload))
+            while not self.stop.is_set():
+                child = self.spawn(command, stdout=subprocess.PIPE)
+                try:
+                    stream = child.stdout
+                    while not self.stop.is_set() and (header := stream.read(HEADER.size)):
+                        if len(header) != HEADER.size:
+                            break
+                        length, captured, _ = HEADER.unpack(header)
+                        if length > 10 * 1024 * 1024:
+                            break
+                        payload = stream.read(length)
+                        if len(payload) != length:
+                            break
+                        self.queue_frame(captured, header + payload)
+                except OSError:
+                    pass
+                finally:
+                    self.retire(child)
+                if self.frames or self.stop.is_set():
+                    break
+                captured = time.time_ns()
+                self.queue_frame(captured, HEADER.pack(0, captured, 0))
+                self.stop.wait(1)
         finally:
             self.capture_done.set()
+
+    def queue_frame(self, captured, packet):
+        try:
+            self.latest.get_nowait()
+        except queue.Empty:
+            pass
+        self.latest.put_nowait((captured, packet))
+
+    @staticmethod
+    def read_frame(vision, packet, captured):
+        vision.stdin.write(packet)
+        vision.stdin.flush()
+        response = json.loads(vision.stdout.readline())
+        if response.get("captured_ns") != captured:
+            raise ValueError("画面序号与识别结果不一致")
+        return response
 
     def run(self):
         try:
@@ -78,7 +135,7 @@ class Simulation:
 
     def close(self):
         self.stop.set()
-        for child in self.children:
+        for child in tuple(self.children):
             if child.poll() is None:
                 child.terminate()
 
@@ -115,23 +172,27 @@ class Simulation:
             wsl_command + ["test", "-x", wsl_venv], creationflags=subprocess.CREATE_NO_WINDOW,
             capture_output=True, timeout=15,
         ).returncode == 0
-        vision = self.spawn(wsl_command + ["env", "OMP_THREAD_LIMIT=1", "PYTHONDONTWRITEBYTECODE=1",
-                                          wsl_venv if venv_available else "python3", "-u", wsl_script, "--root", wsl_root,
-                                          "--references", wsl_data],
-                            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        vision_command = wsl_command + ["env", "OMP_THREAD_LIMIT=1", "PYTHONDONTWRITEBYTECODE=1",
+                                       wsl_venv if venv_available else "python3", "-u", wsl_script, "--root", wsl_root,
+                                       "--references", wsl_data]
         sys.path.insert(0, str(dojo_source))
+        from intent_analyzer import compute_discard_ukeire, count_visible_tiles
         from mortal_engine import MortalModel, TILE_CN, V4PlayerState
 
         model = MortalModel(weights_path=str(weights))
         self.publish({"status": "等待牌局画面", "options": []})
-        capture = self.spawn(command, stdout=subprocess.PIPE)
-        threading.Thread(target=self.capture, args=(capture,), daemon=True).start()
+        capture_worker = threading.Thread(target=self.capture, args=(command,), daemon=True)
+        capture_worker.start()
 
         def evaluate(history):
             state = V4PlayerState(0, quick_eval=False)
             try:
-                state.update_events([json.dumps(event) for event in history], encode_last=True)
+                events = events_for_decision(history)
+                state.update_events([json.dumps(event) for event in events], encode_last=True)
                 if state.cached_mask is None or not state.cached_mask.any():
+                    return []
+                last = events[-1]
+                if last["type"] == "dahai" and last["actor"] != 0 and not state.cached_mask[38:44].any():
                     return []
                 return model.evaluate_state(state, 0)["candidates"]
             except (ValueError, RuntimeError) as error:
@@ -141,27 +202,83 @@ class Simulation:
                                                 ensure_ascii=False) + "\n")
                 return []
 
-        advice = AdviceSession(evaluate, TILE_CN)
-        with vision.stdin as incoming, vision.stdout as outgoing:
+        def evaluate_snapshot(reading):
+            if reading.get("reaction_prompt"):
+                return snapshot_reactions(reading, TILE_CN)
+            return snapshot_discards(reading, TILE_CN, count_visible_tiles, compute_discard_ukeire)
+
+        advice = AdviceSession(evaluate, TILE_CN, evaluate_snapshot, estimate_reactions=True)
+        confirmations = Confirmations(TILE_CN)
+        reading = {"status": "waiting", "message": "等待牌局画面"}
+        status, options = "等待牌局画面", []
+        confirmation_error = None
+
+        def present():
+            captured = reading.get("captured_ns")
+            self.publish({"status": status, "options": options,
+                          "inferred_history": advice.tracker.inferred_history,
+                          "snapshot_advice": advice.snapshot_active,
+                          "estimated_reaction": advice.estimated_reaction,
+                          "captured_ns": captured,
+                          "latency_ms": round((time.time_ns() - captured)/1e6) if captured else None,
+                          "round": reading.get("round"), "remaining_tiles": reading.get("remaining_tiles"),
+                          "honba": reading.get("honba"), "dealer": reading.get("dealer"),
+                          "riichi": advice.opponent_riichi, "checks": reading.get("checks"),
+                          "reaction_prompt": bool(reading.get("reaction_prompt")),
+                          "riichi_stick_seats": reading.get("riichi_stick_seats", []),
+                          "confirmation": confirmations.prompt, "confirmation_error": confirmation_error})
+
+        def receive_answers():
+            nonlocal status, options, confirmation_error
+            while True:
+                try:
+                    identifier, choice = self.answers.get_nowait()
+                except queue.Empty:
+                    return
+                applied, confirmation_error = confirmations.answer(identifier, choice)
+                if applied:
+                    status, options = confirmations.replay(advice)
+                    if reading is not confirmations.frame:
+                        status, options = advice.update(confirmations.apply(reading))
+                present()
+
+        vision = None
+        worker = ThreadPoolExecutor(max_workers=1)
+        try:
             while not self.stop.is_set():
                 try:
                     captured, packet = self.latest.get(timeout=.25)
                 except queue.Empty:
+                    receive_answers()
                     if self.capture_done.is_set():
                         break
                     continue
-                incoming.write(packet)
-                incoming.flush()
-                line = outgoing.readline()
-                if not line:
-                    raise RuntimeError("画面识别子进程已退出")
-                reading = json.loads(line)
-                if reading["captured_ns"] != captured:
-                    raise RuntimeError("画面序号与识别结果不一致")
-                status, options = advice.update(reading)
-                self.publish({"status": status, "options": options,
-                              "captured_ns": captured, "latency_ms": round((time.time_ns() - captured)/1e6),
-                              "round": reading.get("round"), "remaining_tiles": reading.get("remaining_tiles")})
+                reading = {"status": "waiting", "message": "正在重连画面识别", "captured_ns": captured}
+                for _ in range(2):
+                    if self.stop.is_set():
+                        break
+                    if vision is None:
+                        vision = self.spawn(vision_command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+                    try:
+                        frame = worker.submit(self.read_frame, vision, packet, captured)
+                        reading = frame.result(timeout=18)
+                        break
+                    except (OSError, ValueError, TimeoutError):
+                        self.retire(vision)
+                        vision = None
+                        advice.tracker.missed_reading = True
+                old_prompt = confirmations.prompt
+                confirmations.bind(reading)
+                status, options = advice.update(confirmations.apply(reading))
+                confirmations.observe(reading, advice.tracker, advice.riichi_seats)
+                if old_prompt != confirmations.prompt:
+                    confirmation_error = None
+                receive_answers()
+                present()
+        finally:
+            if vision is not None:
+                self.retire(vision)
+            worker.shutdown(cancel_futures=True)
         if self.frames:
             self.publish({"status": "录帧测试结束", "options": []})
         elif not self.stop.is_set():
@@ -173,51 +290,167 @@ class Overlay:
         self.root = root
         self.simulation = simulation
         self.exit_with_source = exit_with_source
-        root.title("人机模拟 · Mortal-S42")
+        root.title("Maisoul · Mortal-S42")
         root.attributes("-topmost", True)
+        self.width = max(352, round(root.winfo_fpixels("3.7i")))
+        self.text_width = self.width - 32
         x = round(root.winfo_screenwidth() * 365 / 1920)
         y = round(root.winfo_screenheight() * 82 / 1080)
-        root.geometry(f"320x182+{x}+{y}")
+        root.geometry(f"{self.width}x182+{x}+{y}")
         root.resizable(False, False)
         root.configure(bg=DARK)
         root.protocol("WM_DELETE_WINDOW", self.close)
         root.bind("<Escape>", lambda _event: self.close())
 
-        margin = tk.Frame(root, bg=DARK, padx=16, pady=10)
-        margin.pack(fill=tk.BOTH, expand=True)
-        tk.Label(margin, text="模型选择偏好", fg=WHITE, bg=DARK,
+        self.margin = tk.Frame(root, bg=DARK, padx=16, pady=10)
+        self.margin.pack(fill=tk.BOTH, expand=True)
+        tk.Label(self.margin, text="模型选择偏好", fg=WHITE, bg=DARK,
                  font=("Microsoft YaHei UI", 12, "bold"), anchor="w").pack(fill=tk.X)
-        self.status = tk.Label(margin, text="正在加载本地模型", fg=MUTED, bg=DARK,
+        self.status = tk.Label(self.margin, text="正在加载本地模型", fg=MUTED, bg=DARK,
+                               justify=tk.LEFT, wraplength=self.text_width,
                                font=("Microsoft YaHei UI", 9), anchor="w")
         self.status.pack(fill=tk.X, pady=(2, 6))
+        self.option_list = tk.Frame(self.margin, bg=DARK)
+        self.option_list.pack(fill=tk.X)
         self.rows = []
-        for index in range(3):
-            row = tk.Frame(margin, bg=DARK)
-            row.pack(fill=tk.X, pady=2)
+        for index in range(7):
+            row = tk.Frame(self.option_list, bg=DARK)
+            row.columnconfigure(0, weight=1)
             foreground = GOLD if index == 0 else WHITE
-            label = tk.Label(row, text="", fg=foreground, bg=DARK, font=("Microsoft YaHei UI", 11))
-            value = tk.Label(row, text="", fg=foreground, bg=DARK, font=("Segoe UI", 13, "bold"))
-            label.pack(side=tk.LEFT)
-            value.pack(side=tk.RIGHT)
-            self.rows.append((label, value))
+            label = tk.Label(row, text="", fg=foreground, bg=DARK, font=("Microsoft YaHei UI", 11), justify=tk.LEFT)
+            value = tk.Label(row, text="", fg=foreground, bg=DARK, font=("Microsoft YaHei UI", 11, "bold"),
+                             justify=tk.RIGHT, wraplength=self.text_width // 2)
+            label.grid(row=0, column=0, sticky="w")
+            value.grid(row=0, column=1, sticky="e", padx=(8, 0))
+            self.rows.append((row, label, value))
 
-        tk.Label(margin, text="按画面复原的模型权重", fg=MUTED, bg=DARK,
-                 font=("Microsoft YaHei UI", 8), anchor="w").pack(side=tk.BOTTOM, fill=tk.X, pady=(6, 0))
+        self.riichi = tk.Label(self.margin, fg=GOLD, bg=DARK, font=("Microsoft YaHei UI", 9), anchor="w",
+                               justify=tk.LEFT, wraplength=self.text_width)
+
+        self.note = tk.Label(self.margin, text="按画面复原的模型权重", fg=MUTED, bg=DARK,
+                             font=("Microsoft YaHei UI", 9), anchor="w", justify=tk.LEFT, wraplength=self.text_width)
+        self.note.pack(side=tk.BOTTOM, fill=tk.X, pady=(6, 0))
+        self.confirm_panel = tk.Frame(self.margin, bg=DARK)
+        self.confirm_text = tk.Label(self.confirm_panel, bg=DARK, fg=GOLD, justify=tk.LEFT, wraplength=self.text_width,
+                                     font=("Microsoft YaHei UI", 9), anchor="w")
+        self.confirm_text.pack(fill=tk.X)
+        self.confirm_choices = tk.Frame(self.confirm_panel, bg=DARK)
+        self.confirm_choices.pack(fill=tk.X, pady=(4, 0))
+        for column in range(3):
+            self.confirm_choices.columnconfigure(column, weight=1, uniform="choices")
+        self.prompt_id = None
+        self.input_window = None
+        self.input_error = None
+        self.display_height = None
         excluded = configure_overlay(root)
         simulation.publish({"status": "正在加载本地模型", "options": [], "capture_excluded": excluded})
         self.worker = threading.Thread(target=simulation.run, daemon=True)
         self.worker.start()
-        root.after(60, self.tick)
+        self.tick_job = root.after(60, self.tick)
 
     def render(self, info):
         options = info["options"]
         self.status.configure(text=info["status"])
-        for index, (label, value) in enumerate(self.rows):
+        if info.get("estimated_reaction"):
+            note = "局部牌面估算 · Mortal"
+        elif info.get("snapshot_advice"):
+            if any(choice.get("detail") == "可选" for choice in options):
+                note = "按当前牌面判定 · 可选动作"
+            else:
+                note = "按当前手牌排序 · 向听和有效进张"
+        else:
+            note = "模型权重"
+        if info.get("inferred_history"):
+            note += " · 本局已补录"
+        self.note.configure(text=note)
+        opponents = [SEAT_NAMES[seat] for seat in SEATS[1:] if seat in info.get("riichi", ())]
+        if opponents:
+            self.riichi.configure(text="、".join(opponents) + "已立直")
+            self.riichi.pack(side=tk.BOTTOM, fill=tk.X, before=self.note)
+        else:
+            self.riichi.pack_forget()
+        question = info.get("confirmation")
+        self.render_confirmation(question, info.get("confirmation_error"))
+        for index, (row, label, value) in enumerate(self.rows):
             option = options[index] if index < len(options) else None
+            if option:
+                row.pack(fill=tk.X, pady=2)
+            else:
+                row.pack_forget()
             label.configure(text=option["label"] if option else "")
-            value.configure(text=f"{option['prob']:.1f}%" if option else "")
+            value.configure(text=(option.get("detail") or f"{option['prob']:.1f}%") if option else "")
+            label.configure(wraplength=self.text_width - self.text_width // 2 - 10 if option and option.get("detail")
+                            else self.text_width - round(self.root.winfo_fpixels(".82i")))
+        self.root.update_idletasks()
+        height = max(150, self.margin.winfo_reqheight())
+        if height != self.display_height:
+            self.root.geometry(f"{self.width}x{height}")
+            self.display_height = height
+
+    def render_confirmation(self, question, error):
+        identifier = question["id"] if question else None
+        if identifier != self.prompt_id:
+            self.prompt_id = identifier
+            self.close_input()
+            for button in self.confirm_choices.winfo_children():
+                button.destroy()
+            if not question:
+                self.confirm_panel.pack_forget()
+                return
+            self.confirm_panel.pack(side=tk.BOTTOM, fill=tk.X, before=self.note, pady=(4, 0))
+            self.confirm_text.configure(text=question["text"])
+            buttons = [(label, lambda choice=choice: self.simulation.answers.put((identifier, choice)))
+                       for label, choice in question["choices"]]
+            if question["entry"]:
+                buttons.append((question["entry"], lambda: self.open_input(question)))
+            buttons.append(("跳过", lambda: self.simulation.answers.put((identifier, None))))
+            for index, (label, command) in enumerate(buttons):
+                row, column = divmod(index, 3)
+                tk.Button(self.confirm_choices, text=label, command=command, padx=4,
+                          wraplength=self.text_width // 3 - 12).grid(row=row, column=column, sticky="ew", padx=2, pady=2)
+        if self.input_error is not None:
+            self.input_error.configure(text=error or "")
+            self.input_window.update_idletasks()
+            self.input_window.geometry(f"{self.width}x{self.input_window.winfo_reqheight()}")
+
+    def open_input(self, question):
+        if self.input_window:
+            self.input_window.lift()
+            return
+        window = self.input_window = tk.Toplevel(self.root)
+        window.title("确认牌局信息")
+        window.transient(self.root)
+        window.attributes("-topmost", True)
+        window.resizable(False, False)
+        x = min(self.root.winfo_x() + self.root.winfo_width() + 12, self.root.winfo_screenwidth() - self.width - 16)
+        y = self.root.winfo_y()
+        window.geometry(f"{self.width}x156+{max(0, x)}+{y}")
+        window.protocol("WM_DELETE_WINDOW", self.close_input)
+        window.bind("<Escape>", lambda _event: self.close_input())
+        tk.Label(window, text=question["text"], wraplength=self.text_width).pack(pady=(9, 3))
+        hint = "例如 三索 或 3s" if question["entry"] == "输入牌" else "例如 碰 白 上家；吃时先写被吃的牌"
+        tk.Label(window, text=hint, wraplength=self.text_width).pack()
+        entry = tk.Entry(window, width=29)
+        entry.pack(pady=4)
+        self.input_error = tk.Label(window, fg="#a12620", wraplength=self.text_width)
+        self.input_error.pack()
+
+        def submit(_event=None):
+            self.simulation.answers.put((question["id"], entry.get()))
+
+        tk.Button(window, text="确认", command=submit).pack()
+        window.bind("<Return>", submit)
+        configure_overlay(window, accept_keyboard=True)
+        window.geometry(f"{self.width}x{window.winfo_reqheight()}")
+        entry.focus_force()
+
+    def close_input(self):
+        if self.input_window:
+            self.input_window.destroy()
+        self.input_window = self.input_error = None
 
     def tick(self):
+        self.tick_job = None
         newest = None
         while True:
             try:
@@ -229,9 +462,12 @@ class Overlay:
         if self.exit_with_source and self.simulation.stop.is_set():
             self.close()
             return
-        self.root.after(60, self.tick)
+        self.tick_job = self.root.after(60, self.tick)
 
     def close(self):
+        if self.tick_job is not None:
+            self.root.after_cancel(self.tick_job)
+            self.tick_job = None
         self.simulation.close()
         self.root.destroy()
 

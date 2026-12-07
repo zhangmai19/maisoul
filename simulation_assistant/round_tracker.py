@@ -7,6 +7,25 @@ SEATS = ("self", "right", "across", "left")
 WINDS = {"东": "E", "南": "S", "西": "W", "北": "N", "東": "E"}
 
 
+def confirmed_screen_riichi(reading):
+    physical = set(reading.get("riichi_stick_seats", ())) if (reading.get("riichi_sticks") or 0) > 0 else set()
+    sideways = {seat for seat, marked in reading.get("riichi", {}).items() if marked}
+    return (physical & sideways) | set(reading.get("manual_riichi", ())) | (sideways & {"self"})
+
+
+def riichi_payments(before, after, sticks_before, sticks_after):
+    if sticks_after is None or sticks_after <= sticks_before or any(score is None for score in after):
+        return set()
+    differences = [a - b for a, b in zip(before, after)]
+    if any(change not in (0, 1000) for change in differences) or sum(differences) != 1000 * (sticks_after - sticks_before):
+        return set()
+    return {actor for actor, change in enumerate(differences) if change == 1000}
+
+
+def stick_count_confirmed(reading):
+    return reading.get("riichi_sticks_ocr", reading.get("riichi_sticks")) == reading.get("riichi_sticks")
+
+
 @dataclass(frozen=True)
 class Meld:
     kind: str
@@ -31,7 +50,7 @@ class Meld:
 @dataclass(frozen=True)
 class View:
     key: tuple
-    remaining: int
+    remaining: int | None
     hand: tuple
     standing: tuple
     drawn: str | None
@@ -41,6 +60,8 @@ class View:
     scores: tuple
     sticks: int
     dora: tuple
+    reacting: bool
+    sticks_confirmed: bool
 
     @classmethod
     def from_reading(cls, row):
@@ -57,18 +78,25 @@ class View:
                        m.get("called_idx"), m.get("added_idx")) for m in row["melds"][seat])
             for seat in SEATS
         )
-        rivers = tuple(tuple((entry["pai"], entry["riichi"]) for entry in row["rivers"][seat])
+        confirmed = confirmed_screen_riichi(row) | {"self"}
+        rivers = tuple(tuple((entry["pai"], entry["riichi"] and seat in confirmed) for entry in row["rivers"][seat])
                        for seat in SEATS)
-        if (not dora or any(None in m.tiles for group in melds for m in group)
+        if (None in standing or not dora or None in dora or any(None in m.tiles for group in melds for m in group)
                 or (row.get("drawn_slot") and drawn is None)):
             raise ValueError("等待完整牌面")
         if any(m.kind == "kakan" and m.added is None for group in melds for m in group):
             raise ValueError("等待加杠牌面")
+        key = (row["round"], row["honba"], SEATS.index(row["dealer"]))
+        if key[0][0] not in WINDS or key[0][1] not in "1234":
+            raise ValueError("等待局数和计分板")
+        if any(row["scores"][seat] is None for seat in SEATS):
+            raise ValueError("等待完整计分板")
         return cls(
-            (row["round"], row["honba"], SEATS.index(row["dealer"])),
+            key,
             row["remaining_tiles"], tuple(sorted(standing + ((drawn,) if drawn else ()))),
             standing, drawn, SEATS.index(row["active_seat"]) if row.get("active_seat") else None,
             rivers, melds, tuple(row["scores"][seat] for seat in SEATS), row["riichi_sticks"], dora,
+            bool(row.get("reaction_prompt")), stick_count_confirmed(row),
         )
 
 
@@ -111,7 +139,7 @@ def next_meld(position, goal, actor):
 
 def calls_on(position, goal, source):
     for actor in range(4):
-        if actor == source:
+        if actor == source or actor in position.reaches:
             continue
         meld = next_meld(position, goal, actor)
         if meld and meld.kind in {"chi", "pon", "daiminkan"} and meld.source == source:
@@ -165,7 +193,8 @@ def possible_prefix(position, goal):
 
 
 def is_goal(position, goal):
-    return ((goal.drawn is None or
+    return ((not goal.reacting or (position.phase == "reaction" and position.actor != 0))
+            and (goal.drawn is None or
              (position.actor == 0 and position.phase == "discard" and position.last_draw == goal.drawn))
             and position.remaining == goal.remaining and position.hand == goal.hand
             and position.rivers == goal.rivers and position.melds == goal.melds
@@ -191,36 +220,65 @@ def update_markers(position, goal):
     return replace(position, scores=scores, sticks=sticks, pending=pending, dora=dora), tuple(events)
 
 
-def draw_step(position, goal):
+def draw_step(position, goal, recover_own_draws, infer_missing):
     if position.remaining <= goal.remaining:
         return
     actor = position.actor
     if actor == 0:
         draws = needed_draws(position, goal)
-        # Multiple unseen player draws cannot be unambiguously ordered.
-        if len(draws) != 1:
+        if recover_own_draws:
+            # The visible draw belongs to the final turn, even when earlier draws were missed.
+            final_draw = goal.drawn and position.remaining - 1 == goal.remaining
+            if goal.drawn is not None:
+                if final_draw:
+                    draws = (goal.drawn,) if goal.drawn in draws else ()
+                elif goal.drawn in draws:
+                    remaining = list(draws)
+                    remaining.remove(goal.drawn)
+                    draws = remaining
+                else:
+                    return
+            own_river = goal.rivers[0]
+            index = len(position.rivers[0])
+            if not final_draw and (infer_missing or actor in position.reaches):
+                discarded = own_river[index][0] if index < len(own_river) else None
+                call_tiles = {meld.called_tile for _, meld in calls_on(position, goal, actor)}
+                upcoming = next_meld(position, goal, actor)
+                if upcoming is not None and upcoming.kind == "ankan":
+                    call_tiles.update(upcoming.tiles)
+                if actor in position.reaches and (discarded is not None or call_tiles):
+                    draws = [tile for tile in draws if tile == discarded or tile in call_tiles]
+                draws = sorted(set(draws), key=lambda tile: (tile not in call_tiles, tile != discarded, tile))
+        elif len(draws) != 1:
             return
-        tile = draws[0]
-        hand = tuple(sorted((*position.hand, tile)))
     else:
-        tile = "?"
-        hand = position.hand
-    event = {"type": "tsumo", "actor": actor, "pai": tile}
-    yield replace(position, phase="discard", remaining=position.remaining-1, hand=hand,
-                  last_draw=(tile if actor == 0 else None)), (event,)
+        draws = ("?",)
+    for tile in dict.fromkeys(draws):
+        hand = tuple(sorted((*position.hand, tile))) if actor == 0 else position.hand
+        event = {"type": "tsumo", "actor": actor, "pai": tile}
+        yield replace(position, phase="discard", remaining=position.remaining-1, hand=hand,
+                      last_draw=tile), (event,)
 
 
-def discard_steps(position, goal):
+def discard_steps(position, goal, infer_missing, default_tsumogiri):
     actor = position.actor
     current = position.rivers[actor]
     target = goal.rivers[actor]
-    candidates = set()
+    paid = (goal.sticks_confirmed and actor not in position.reaches and not any(flag for _, flag in target)
+            and actor in riichi_payments(position.scores, goal.scores, position.sticks, goal.sticks))
+    calls = {(meld.called_tile, paid) for _, meld in calls_on(position, goal, actor)}
+    candidates = set(calls)
     if len(current) < len(target) and current == target[:len(current)]:
         candidates.add(target[len(current)])
-    for _, meld in calls_on(position, goal, actor):
-        candidates.add((meld.called_tile, False))
 
-    for tile, sideways in sorted(candidates):
+    if infer_missing:
+        yield from kan_steps(position, goal)
+        ordered = sorted(candidates, key=lambda item: (item not in calls, item[0] != position.last_draw, item))
+    else:
+        ordered = sorted(candidates)
+    for tile, sideways in ordered:
+        if actor == 0 and actor in position.reaches and tile != position.last_draw:
+            continue
         hand = position.hand if actor else remove_tiles(position.hand, [tile])
         if hand is None:
             continue
@@ -228,15 +286,28 @@ def discard_steps(position, goal):
         events = ({"type": "reach", "actor": actor},) if declaration else ()
         reach_actors = (*position.reaches, actor) if declaration else position.reaches
         pending = (*position.pending, actor) if declaration else position.pending
-        event = {"type": "dahai", "actor": actor, "pai": tile,
-                 "tsumogiri": actor == 0 and tile == position.last_draw}
+        tsumogiri = tile == position.last_draw or (default_tsumogiri and position.last_draw == "?")
+        event = {"type": "dahai", "actor": actor, "pai": tile, "tsumogiri": tsumogiri}
         river = seat_update(position.rivers, actor, (*current, (tile, sideways)))
         yield replace(position, phase="reaction", hand=hand, last_draw=None, rivers=river,
                       reaches=reach_actors, pending=pending), (*events, event)
 
+    if not infer_missing:
+        yield from kan_steps(position, goal)
+
+
+def kan_steps(position, goal):
+    if position.last_draw is None:
+        return
+    actor = position.actor
     upcoming = next_meld(position, goal, actor)
     if upcoming is not None and upcoming.kind == "ankan":
-        hand = position.hand if actor else remove_tiles(position.hand, upcoming.tiles)
+        if actor != 0:
+            hand = position.hand
+        elif actor not in position.reaches or position.last_draw in upcoming.tiles:
+            hand = remove_tiles(position.hand, upcoming.tiles)
+        else:
+            hand = None
         if hand is not None:
             new_melds = seat_update(position.melds, actor, (*position.melds[actor], upcoming))
             event = {"type": "ankan", "actor": actor, "consumed": list(upcoming.tiles)}
@@ -254,7 +325,7 @@ def discard_steps(position, goal):
             yield replace(position, phase="draw", hand=hand, melds=new_melds, last_draw=None), (event,)
 
 
-def reaction_steps(position, goal):
+def reaction_steps(position, goal, recover_own_draws, infer_missing):
     source = position.actor
     tile = position.rivers[source][-1][0]
     for actor, meld in calls_on(position, goal, source):
@@ -269,83 +340,271 @@ def reaction_steps(position, goal):
                  "consumed": list(meld.consumed)}
         yield replace(position, actor=actor, phase="draw" if meld.kind == "daiminkan" else "discard",
                       hand=hand, rivers=new_rivers, melds=new_melds, last_draw=None), (event,)
-    yield from draw_step(replace(position, actor=(source+1) % 4, phase="draw"), goal)
+    if position.rivers[source] == goal.rivers[source][:len(position.rivers[source])]:
+        following = replace(position, actor=(source+1) % 4, phase="draw")
+        yield from draw_step(following, goal, recover_own_draws, infer_missing)
 
 
-def reconcile(start, goal):
+def reconcile(start, goal, *, infer_missing=False, default_tsumogiri=False):
     """Find an event order consistent with successive stable observations."""
-    if start.remaining - goal.remaining not in range(9):
+    same_melds = start.melds == goal.melds
+    if start.remaining < goal.remaining:
         return None
+    recover_own_draws = same_melds or infer_missing
+    require_unique = same_melds and not infer_missing
     frontier = [(start, ())]
-    visited = set()
-    while frontier and len(visited) < 512:
+    solution = None
+    for _ in range(512):
+        if not frontier:
+            break
         current, events = frontier.pop()
-        if current in visited or not possible_prefix(current, goal):
+        if not possible_prefix(current, goal):
             continue
-        visited.add(current)
         current, markers = update_markers(current, goal)
         events += markers
         if is_goal(current, goal):
-            return current, events
+            if solution is None:
+                solution = current, events
+            elif solution[1] != events:
+                return None if require_unique else (*solution, True)
+            continue
         if current.phase == "reaction":
-            choices = reaction_steps(current, goal)
+            choices = reaction_steps(current, goal, recover_own_draws, infer_missing)
         elif current.phase == "discard":
-            choices = discard_steps(current, goal)
+            choices = discard_steps(current, goal, infer_missing, default_tsumogiri)
         else:
-            choices = draw_step(current, goal)
+            choices = draw_step(current, goal, recover_own_draws, infer_missing)
         frontier.extend((nxt, events + extension) for nxt, extension in reversed(list(choices)))
-    return None
+    if solution is None or (frontier and require_unique):
+        return None
+    used_default = default_tsumogiri and any(event["type"] == "dahai" and event["actor"] != 0 and event["tsumogiri"]
+                                           for event in solution[1])
+    return *solution, bool(frontier) or used_default
+
+
+def opening_state(goal, guess):
+    kyoku, honba, dealer = goal.key
+    reached = [actor for actor, river in enumerate(goal.rivers) if any(sideways for _, sideways in river)] if guess else []
+    reached = reached[:goal.sticks]
+    scores = tuple(score + (1000 if actor in reached else 0) for actor, score in enumerate(goal.scores))
+    sticks = goal.sticks - len(reached)
+    begin = {"type": "start_kyoku", "bakaze": WINDS[kyoku[0]], "dora_marker": goal.dora[0],
+             "kyoku": int(kyoku[1]), "honba": honba, "kyotaku": sticks, "oya": dealer,
+             "scores": list(scores), "tehais": [list(goal.standing), *([["?"] * 13 for _ in range(3)])]}
+    start = Position(dealer, "draw", 70, tuple(sorted(goal.standing)), ((),)*4, ((),)*4,
+                     scores, sticks, goal.dora[:1], (), ())
+    return start, ({"type": "start_game", "id": 0}, begin)
+
+
+def wall_candidates(goal, row):
+    # Each kan accounts for an extra draw. A chi or pon removes a discard
+    # from the river and replaces the caller's draw, so those effects cancel.
+    kan = sum(m.kind in {"ankan", "kakan", "daiminkan"} for groups in goal.melds for m in groups)
+    after_discard = 70 - sum(map(len, goal.rivers)) - kan
+    pending_draw = len(goal.hand) == 14 - 3 * len(goal.melds[0]) or any(
+        row.get("closed_tile_counts", {}).get(seat) == 14 - 3 * len(goal.melds[actor])
+        for actor, seat in enumerate(SEATS)
+    )
+    estimated = after_discard - int(pending_draw)
+    possible = (estimated,) if goal.drawn is not None else (estimated, after_discard - int(not pending_draw))
+    order = (goal.remaining, *possible) if goal.remaining in possible else (*possible, goal.remaining)
+    return tuple(value for value in dict.fromkeys(order) if isinstance(value, int) and 0 <= value <= 70)
+
+
+def restore_riichi(goal, previous):
+    rivers = list(goal.rivers)
+    paid = riichi_payments(previous.scores, goal.scores, previous.sticks, goal.sticks) if goal.sticks_confirmed else set()
+    for actor, river in enumerate(rivers):
+        prior = previous.rivers[actor]
+        for index, ((tile, _), (old_tile, sideways)) in enumerate(zip(river, prior)):
+            if tile != old_tile:
+                break
+            if sideways and not any(flag for _, flag in river):
+                rivers[actor] = seat_update(river, index, (tile, True))
+                break
+        newly_paid = actor in paid and actor not in previous.reaches
+        if newly_paid and river and not any(flag for _, flag in rivers[actor]):
+            if len(river) > len(prior):
+                index = len(prior)
+                rivers[actor] = seat_update(river, index, (river[index][0], True))
+            elif previous.phase == "reaction" and previous.actor == actor and river == prior:
+                rivers[actor] = seat_update(river, len(river) - 1, (river[-1][0], True))
+    return replace(goal, rivers=tuple(rivers))
+
+
+def with_honba(events, honba):
+    if events and events[1]["honba"] != honba:
+        return events[:1] + ({**events[1], "honba": honba},) + events[2:]
+    return events
+
+
+def reuse_table_identity(row, key, position):
+    if row.get("status") not in {"visible", "inconclusive"} or (row.get("round") and row.get("dealer")):
+        return row
+    rivers = row.get("rivers", {})
+    if key and position and row.get("honba") in (None, key[1]) and row.get("dealer") in (None, SEATS[key[2]]):
+        matching_round = row.get("round") == key[0] or (row.get("round") is None and row.get("kyoku") == int(key[0][1]))
+        if matching_round and tuple(row.get("dora_indicators", ()))[:1] == position.dora[:1]:
+            for actor, seat in enumerate(SEATS):
+                prior = position.rivers[actor]
+                current = rivers.get(seat, ())
+                if len(current) < len(prior) or any(a != b["pai"] for (a, _), b in zip(prior, current)):
+                    break
+            else:
+                if any(position.rivers) or row.get("round") == key[0] and row.get("remaining_tiles") in (69, 70):
+                    return {**row, "round": key[0], "dealer": SEATS[key[2]]}
+    if row.get("dealer") is None and row.get("remaining_tiles") == 69 and not any(row.get("melds", {}).values()):
+        first = [seat for seat, river in rivers.items() for _ in river]
+        if len(first) == 1 and rivers[first[0]][0].get("pai") is not None:
+            return {**row, "dealer": first[0]}
+        if not first and row.get("hand") and (row.get("drawn") or len(row["hand"]) == 14):
+            return {**row, "dealer": "self"}
+    return row
+
+
+def reuse_scores(row, position):
+    """Use the previous public totals when one OCR field disagrees with the visible pot."""
+    if row.get("riichi_sticks_ocr") != position.sticks:
+        return row
+    scores = row.get("scores", {})
+    if sum(scores.get(seat) != position.scores[actor] for actor, seat in enumerate(SEATS)) != 1:
+        return row
+    if sum(position.scores) + 1000 * position.sticks != 100000:
+        return row
+    checks = [check for check in row.get("checks", ()) if check != "score_and_riichi_stick_total_conflict"]
+    status = row.get("status")
+    if status == "inconclusive" and not checks and row.get("checks"):
+        status = "visible"
+    return {**row, "scores": dict(zip(SEATS, position.scores)), "riichi_sticks": position.sticks,
+            "status": status, "checks": checks}
+
+
+def reuse_known_tiles(row, position):
+    if set(row.get("checks", ())) != {"unread_tiles"}:
+        return row
+    groups = row.get("melds", {})
+    if any(len(groups.get(seat, ())) != len(position.melds[actor]) for actor, seat in enumerate(SEATS)):
+        return row
+    rivers = {}
+    for actor, seat in enumerate(SEATS):
+        river = row["rivers"][seat]
+        prior = position.rivers[actor]
+        prefix_matches = len(river) >= len(prior) and all(entry["pai"] in (tile, None) for entry, (tile, _) in zip(river, prior))
+        rivers[seat] = [({**entry, "pai": prior[index][0]} if prefix_matches and index < len(prior) and entry["pai"] is None else entry)
+                        for index, entry in enumerate(river)]
+    hand = row.get("hand")
+    dora = [tile if tile is not None or index >= len(position.dora) else position.dora[index]
+            for index, tile in enumerate(row.get("dora_indicators", ()))]
+    public = [*dora, *(entry["pai"] for river in rivers.values() for entry in river),
+              *(tile for melds in groups.values() for meld in melds for tile in meld["tiles"])]
+    if row.get("drawn_slot"):
+        public.append(row.get("drawn"))
+    if not hand or None in hand or None in public:
+        return row
+    if any(count > 4 for count in Counter(tile.removesuffix("r") for tile in (*hand, *public)).values()):
+        return row
+    return {**row, "status": "visible", "checks": [], "rivers": rivers, "dora_indicators": dora}
 
 
 class RoundTracker:
-    """Keep only synchronized histories and never infer a private opponent draw."""
+    """Keep a history consistent with the visible table, with defaults for missed actions."""
 
     def __init__(self):
         self.key = None
         self.position = None
+        self.opening = None
+        self.opening_inferred = False
         self.history = ()
         self.synchronized = False
+        self.missed_reading = False
+        self.history_inferred = False
+        self.honba_provisional = False
+
+    @property
+    def inferred_history(self):
+        return self.history_inferred or self.honba_provisional
 
     @property
     def decision_position(self):
         if self.position is None:
             return None
         p = self.position
-        return self.key, p.actor, p.phase, p.remaining, p.hand, p.rivers, p.melds
+        return self.key, p.actor, p.phase, p.remaining, p.hand, p.rivers, p.melds, p.reaches, p.scores, p.sticks, p.dora
 
     def observe(self, row):
         self.synchronized = False
+        row = reuse_table_identity(row, self.key, self.position)
+        rivers = row.get("rivers", {})
+        new_deal = (self.position and any(self.position.rivers) and len(rivers) == len(SEATS)
+                    and not any(rivers.values()) and row.get("remaining_tiles") in (69, 70))
+        continuing = (self.key and not new_deal and row.get("round") == self.key[0]
+                      and row.get("dealer") == SEATS[self.key[2]])
+        honba_read = row.get("honba")
+        provisional = honba_read is None and (not continuing or self.honba_provisional)
+        correct_honba = continuing and self.honba_provisional and honba_read is not None
+        if honba_read is None and row.get("round") and row.get("dealer"):
+            row = {**row, "honba": self.key[1] if continuing else 0}
+        if continuing and self.position and (row.get("honba") == self.key[1] or correct_honba):
+            row = reuse_scores(row, self.position)
+            row = reuse_known_tiles(row, self.position)
         try:
             goal = View.from_reading(row)
         except (KeyError, ValueError, TypeError, IndexError) as error:
+            self.missed_reading = True
             return str(error) if isinstance(error, ValueError) else "等待完整牌局"
 
-        if self.key != goal.key or (self.position and goal.remaining > self.position.remaining + 3):
-            self.key, self.position, self.history = goal.key, None, ()
-        if self.position is None:
-            if (len(goal.standing) != 13 or goal.rivers[0] or goal.melds[0] or
-                    len(goal.dora) != 1 or goal.remaining < 65 or
-                    any(sideways for river in goal.rivers for _, sideways in river)):
-                return "等下一局起手牌，以同步牌局"
-            kyoku, honba, dealer = goal.key
-            begin = {"type": "start_kyoku", "bakaze": WINDS[kyoku[0]], "dora_marker": goal.dora[0],
-                     "kyoku": int(kyoku[1]), "honba": honba, "kyotaku": goal.sticks, "oya": dealer,
-                     "scores": list(goal.scores),
-                     "tehais": [list(goal.standing), *([["?"] * 13 for _ in range(3)])]}
-            start = Position(dealer, "draw", 70, tuple(sorted(goal.standing)), ((),)*4, ((),)*4,
-                             goal.scores, goal.sticks, goal.dora, (), ())
-            events = ({"type": "start_game", "id": 0}, begin)
-        else:
-            start, events = self.position, self.history
+        same_round = self.key == goal.key or correct_honba
+        # A higher OCR value alone cannot start a new round. A deal clears the rivers.
+        if same_round and self.position and self.position.remaining < 60 and not any(goal.rivers):
+            same_round = not (goal.remaining in (69, 70) and not any(goal.melds))
+        if same_round and self.position is not None:
+            goal = restore_riichi(goal, self.position)
+        bases = []
+        if same_round and self.position is not None:
+            opening = self.opening
+            history = self.history
+            if correct_honba:
+                history = with_honba(history, goal.key[1])
+                opening = (opening[0], with_honba(opening[1], goal.key[1]))
+            bases.append((self.position, history, opening, self.opening_inferred,
+                          self.missed_reading, self.history_inferred))
+            if opening and opening[0] != self.position:
+                bases.append((*opening, opening, self.opening_inferred, True, self.opening_inferred))
+        if len(goal.standing) in (13, 14) and not goal.melds[0] and not (len(goal.standing) == 14 and goal.drawn):
+            has_unmarked_draw = len(goal.standing) == 14
+            guess = has_unmarked_draw or bool(goal.rivers[0]) or any(sideways for river in goal.rivers for _, sideways in river)
+            opening = opening_state(replace(goal, standing=goal.standing[:13]), guess)
+            bases.append((*opening, opening, guess, guess, guess))
 
-        aligned = reconcile(start, goal)
-        if aligned is None:
-            return "等待牌局动作同步"
-        self.position, suffix = aligned
+        remaining_values = wall_candidates(goal, row)
+        for start, events, opening, opening_inferred, missed, inferred in bases:
+            for remaining in remaining_values:
+                adjusted = replace(goal, remaining=remaining)
+                missed_turns = start.remaining - remaining > 1
+                infer_missing = missed or missed_turns
+                if not infer_missing:
+                    aligned = reconcile(start, adjusted)
+                    infer_missing = aligned is None
+                if infer_missing:
+                    aligned = reconcile(start, adjusted, infer_missing=True, default_tsumogiri=missed_turns)
+                if aligned is not None:
+                    break
+            else:
+                continue
+            break
+        else:
+            self.missed_reading = True
+            return "正在按当前牌面恢复"
+        self.key, self.opening = goal.key, opening
+        self.honba_provisional = provisional
+        self.opening_inferred = opening_inferred
+        self.position, suffix, used_default = aligned
         self.history = events + suffix
+        self.history_inferred = inferred or used_default
+        self.missed_reading = False
         self.synchronized = True
         if self.position.phase == "reaction" and self.position.actor != 0 and row.get("reaction_prompt"):
             return None
-        if self.position.phase == "discard" and self.position.actor == 0 and goal.active in (0, None):
+        if self.position.phase == "discard" and self.position.actor == 0:
             return None
         return "等待你出牌"

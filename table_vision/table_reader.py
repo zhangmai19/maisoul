@@ -7,10 +7,12 @@ import json
 from itertools import product
 from pathlib import Path
 import shutil
+import subprocess
+import warnings
 import sys
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 ROOT = Path(__file__).resolve().parent.parent
 if (ROOT / "hand_recognizer.py").is_file():
@@ -22,13 +24,14 @@ from closed_counts import infer_meld_counts, read_closed_counts
 from hand_recognizer import find_tiles, replay_identifier
 from meld_geometry import MELD_STRIPS, warp_meld_strip
 from meld_reader import MeldReader
-from river_geometry import ROWS, SIZE, TILE_WIDTH, TILE_HEIGHT, face_fraction, upright_tile, warp_row
-from scoreboard import read_scoreboard
+from river_geometry import ROWS, SIZE, TILE_WIDTH, TILE_HEIGHT, face_fraction, face_profile, tile_edge, upright_tile, warp_row
+from scoreboard import ocr_digits, read_scoreboard
 from tile_templates import classify, glyph, template_bank
 
 DORA_SLOTS = tuple((30 + index * 56, 49, 80 + index * 56, 125) for index in range(5))
-WIND_TEMPLATES = {"东": "1.png", "南": "9.png"}
+WIND_TEMPLATES = {"东": ("1.png", "7.png", "10.png"), "南": ("9.png",)}
 WIND_REGION = (915, 388, 948, 421)
+TILE_CODES = {f"{rank}{suit}" for rank in range(1, 10) for suit in "mps"} | set("ESWNPFC") | {"5mr", "5pr", "5sr"}
 WIND_CORNERS = {
     "self": (800, 498, 851, 535), "right": (1070, 497, 1120, 535),
     "across": (1062, 321, 1110, 348), "left": (812, 320, 860, 351),
@@ -37,11 +40,17 @@ TURN_REGIONS = {
     "self": (903, 504, 1019, 520), "right": (1067, 382, 1089, 460),
     "across": (899, 332, 1017, 348), "left": (832, 380, 856, 461),
 }
+STICK_REGIONS = {
+    "self": (891, 511, 1030, 539), "right": (1094, 349, 1128, 486),
+    "across": (890, 309, 1034, 339), "left": (788, 350, 824, 481),
+}
 COUNTERS = {
-    "kyoku": ((949, 388, 971, 421), "cyan", {1: ("1.png",), 2: ("7.png",), 3: ("9.png",), 4: ("8.png",)}),
+    "kyoku": ((949, 388, 971, 421), "cyan", {1: ("1.png", "2.png", "4.png"), 2: ("7.png",),
+                                            3: ("9.png", "10.png"), 4: ("8.png",)}),
     "riichi_sticks": ((110, 136, 150, 176), "white", {0: ("1.png", "7.png"), 2: ("6.png", "8.png")}),
     "honba": ((247, 136, 290, 176), "white", {0: ("1.png", "8.png"), 1: ("4.png", "7.png"), 2: ("6.png",)}),
 }
+WHITE_COUNTERS = {"honba": (247, 132, 306, 181), "riichi_sticks": (109, 132, 172, 181)}
 
 
 def normalize_frame(image):
@@ -53,6 +62,14 @@ def normalize_frame(image):
 def open_frame(path):
     with Image.open(path) as image:
         return normalize_frame(image)
+
+
+def optional_reference(root, name):
+    try:
+        return open_frame(root / name)
+    except (OSError, ValueError) as error:
+        warnings.warn(f"跳过无法读取的校准截图 {name} · {error}", stacklevel=2)
+        return None
 
 DEFAULT_EXTRA_TILES = {
     "8.png": [{"tile": "5m", "source": "river", "seat": "across", "row": 2,
@@ -75,12 +92,18 @@ def references(root, excluded):
     for name, recorded in labels.items():
         if name in excluded:
             continue
-        im = open_frame(root / name)
-        tiles, _ = find_tiles(im)
+        im = optional_reference(root, name)
+        if im is None:
+            continue
         codes = recorded["standing"] + ([recorded["drawn"]] if recorded["drawn"] else [])
-        if len(tiles) != len(codes):
-            raise ValueError(f"Unexpected hand geometry in reference {name}")
-        yield from zip(codes, tiles)
+        try:
+            tiles, _ = find_tiles(im)
+        except ValueError:
+            tiles = []
+        if len(tiles) == len(codes):
+            yield from zip(codes, tiles)
+        else:
+            warnings.warn(f"跳过手牌数与标注不一致的手牌样本 {name}", stacklevel=2)
         for extra in overlays.get(name, ()):
             source = extra["source"]
             if source == "river":
@@ -124,9 +147,10 @@ def read_hand(image, templates):
     return {"hand": tiles, "drawn": None, "drawn_slot": False}
 
 
-def read_sideways(row, start, templates):
-    width = 73
-    candidate = row.crop((start + 1, 0, start + width - 1, TILE_HEIGHT))
+def read_sideways(row, profile, start, templates):
+    expected_end = start + 74
+    end = tile_edge(profile, expected_end, 12)
+    candidate = row.crop((start + 1, 0, end - 1, TILE_HEIGHT))
     if face_fraction(candidate.crop((6, 16, candidate.width - 6, 57))) < .40:
         return None
     # The rotated tile is wider and exposes table above or below its top face.
@@ -135,21 +159,32 @@ def read_sideways(row, start, templates):
     if min(foot, crown) > .18:
         return None
     best = None
-    for top in (0, 8, 12, 15):
-        for height in (52, 57):
-            patch = candidate.crop((0, top, candidate.width, top + height))
-            for direction in (Image.Transpose.ROTATE_90, Image.Transpose.ROTATE_270):
-                tile = patch.transpose(direction)
-                code, cost, margin = classify(glyph(tile), templates)
-                if code is not None and cost < .041 and margin > .002 and (best is None or cost < best[0]):
-                    best = (cost, code)
-    return (width, best[1]) if best is not None else None
+    for right in dict.fromkeys((end, expected_end)):
+        for top in (0, 8, 12, 15):
+            for height in (52, 57):
+                patch = row.crop((start + 1, top, right - 1, top + height))
+                for direction in (Image.Transpose.ROTATE_90, Image.Transpose.ROTATE_270):
+                    tile = patch.transpose(direction)
+                    code, cost, margin = classify(glyph(tile), templates)
+                    if code is not None and cost < .041 and margin > .002 and (best is None or cost < best[0]):
+                        best = (cost, code)
+    if best is not None:
+        return end, best[1]
+    if end != expected_end and max(foot, crown) > .55:
+        return end, None
+    return None
 
 
-def read_river_tile(strip, start, templates):
-    first = upright_tile(strip, start)
+def read_river_tile(strip, start, templates, *, width=TILE_WIDTH, nominal=None):
+    first = strip.crop((start, 0, start + width, TILE_HEIGHT))
     primary = glyph(first)
     best, distance, margin = classify(primary, templates)
+    if nominal is not None and abs(start - nominal) <= 16 and (start != nominal or width != TILE_WIDTH):
+        reference = glyph(upright_tile(strip, nominal))
+        alternate, cost, separation = classify(reference, templates)
+        if alternate is not None and separation > .001 and (best is None or cost + .003 < distance):
+            best, distance, margin, primary = alternate, cost, separation, reference
+            start, width = nominal, TILE_WIDTH
     if best is None:
         return None
     glyph_used = primary
@@ -160,7 +195,7 @@ def read_river_tile(strip, start, templates):
             (0, -2, 2, -4, 4, 6, -6),
             ((.14, .08), (.10, .04), (.06, .12), (.17, .12), (.14, .04)),
         ):
-            candidate = upright_tile(strip, start + shift)
+            candidate = strip.crop((start + shift, 0, start + shift + width, TILE_HEIGHT))
             feature = glyph(candidate, horizontal_margin=inset_x, vertical_margin=inset_y)
             tile, cost, separation = classify(feature, templates)
             if tile not in {None, "P"} and cost < min(.022, distance * .85) and separation > .006:
@@ -183,41 +218,64 @@ def has_highlighted_river_face(tile):
     return float(shaded_face.mean()) >= .50
 
 
+def read_river_row(strip, templates, limit, *, lead, rotated):
+    entries = []
+    profile = face_profile(strip)
+    cursor = tile_edge(profile, lead, 9, leading=True)
+    nominal = lead
+    for _ in range(limit):
+        side = read_sideways(strip, profile, cursor, templates) if not rotated else None
+        if side is not None:
+            cursor, label = side
+            nominal = cursor
+            entries.append({"pai": label, "riichi": True})
+            rotated = True
+        else:
+            end = tile_edge(profile, cursor + TILE_WIDTH, 8)
+            tile = strip.crop((cursor, 0, end, TILE_HEIGHT))
+            if face_fraction(tile) < .39 and not has_highlighted_river_face(tile):
+                break
+            entries.append({"pai": read_river_tile(strip, cursor, templates, width=end - cursor, nominal=nominal), "riichi": False})
+            cursor = end
+            nominal += TILE_WIDTH
+    return entries, rotated
+
+
 def read_rivers(image, templates):
     rivers = {}
     for seat, rows in ROWS.items():
         river = []
         rotated = False
+        next_strip = None
         for row_index, points in enumerate(rows):
             limit = 6 if row_index < 2 else 10
-            strip = warp_row(image, points, limit + 1)
-            cursor = 0
-            for _ in range(limit):
-                tile = upright_tile(strip, cursor)
-                if face_fraction(tile) < .39 and not has_highlighted_river_face(tile):
+            lead = 12
+            strip = next_strip if next_strip is not None else warp_row(image, points, limit + 1, pad_left=lead)
+            next_strip = None
+            entries, rotated = read_river_row(strip, templates, limit, lead=lead, rotated=rotated)
+            river.extend(entries)
+            if len(entries) < limit:
+                if row_index == 2 or len(entries) != limit - 1:
                     break
-                seen = read_river_tile(strip, cursor, templates)
-                side = read_sideways(strip, cursor, templates) if not rotated else None
-                if side is not None:
-                    width, label = side
-                    river.append({"pai": label, "riichi": True})
-                    cursor += width
-                    rotated = True
-                else:
-                    river.append({"pai": seen, "riichi": False})
-                    cursor += TILE_WIDTH
-            if len(river) < 6 * (row_index + 1):
-                break
+                next_limit = 6 if row_index == 0 else 10
+                next_strip = warp_row(image, rows[row_index + 1], next_limit + 1, pad_left=lead)
+                following, _ = read_river_row(next_strip, templates, 1, lead=lead, rotated=rotated)
+                if not following or following[0]["pai"] is None:
+                    break
+                # A subsequent row can only start after all six positions here were used.
+                river.append({"pai": None, "riichi": False})
         rivers[seat] = river
     return rivers
 
 
 def read_dora(image, templates):
-    return [
-        read_face(crop, templates)
-        for region in DORA_SLOTS
-        if face_fraction(crop := image.crop(region)) >= .39
-    ]
+    indicators = []
+    for index, region in enumerate(DORA_SLOTS):
+        crop = image.crop(region)
+        if face_fraction(crop) >= .39 or has_highlighted_river_face(crop):
+            indicators.extend([None] * (index - len(indicators)))
+            indicators.append(read_face(crop, templates))
+    return indicators
 
 
 def cyan_shape(image):
@@ -238,13 +296,30 @@ def normalized_symbol(image, color):
     return np.asarray(ink.resize((32, 48), Image.Resampling.BILINEAR), dtype=np.float32) / 255
 
 
+def reference_symbols(root, paths, region, color, frames):
+    symbols = []
+    for name in (paths,) if isinstance(paths, str) else paths:
+        if name not in frames:
+            frames[name] = optional_reference(root, name)
+        if frames[name] is not None:
+            symbol = normalized_symbol(frames[name].crop(region), color)
+            if symbol is not None:
+                symbols.append(symbol)
+    return symbols
+
+
 def number_templates(root, counters=COUNTERS):
-    frames = {name: open_frame(root / name) for _, _, labels in counters.values()
-              for names in labels.values() for name in names}
+    frames = {}
     templates = {}
     for key, (region, color, labels) in counters.items():
-        templates[key] = [(value, normalized_symbol(frames[name].crop(region), color))
-                          for value, names in labels.items() for name in names]
+        templates[key] = []
+        defaults = COUNTERS[key][2]
+        for value in sorted(defaults.keys() | labels.keys()):
+            samples = reference_symbols(root, labels.get(value, ()), region, color, frames)
+            if not samples:
+                fallback = [name for name in defaults.get(value, ()) if (root / name).is_file()]
+                samples = reference_symbols(root, fallback, region, color, frames)
+            templates[key].extend((value, symbol) for symbol in samples)
     # Both counters use the same font; the scene with a single honba supplies a one.
     templates["riichi_sticks"] += [(value, ink) for value, ink in templates["honba"] if value == 1]
     return templates
@@ -259,6 +334,26 @@ def match_symbol(symbol, references, cutoff):
         return None
     distance, code = min(candidates)
     return code if distance < cutoff else None
+
+
+def read_counter(image, box, tesseract, *, color="white"):
+    crop = image.crop(box)
+    mask = cyan_shape(crop) if color == "cyan" else np.asarray(crop).min(axis=2) > 155
+    ink = Image.fromarray(np.uint8(mask) * 255)
+    bounds = ink.getbbox()
+    if bounds is None or bounds[2] - bounds[0] < 5 or bounds[3] - bounds[1] < 10:
+        return None
+    ink = ImageOps.invert(ink.crop(bounds))
+    scale = 6 if color == "cyan" else 5
+    ink = ImageOps.expand(ink.resize((ink.width * scale, ink.height * scale), Image.Resampling.BILINEAR), border=25, fill=255)
+    try:
+        label = ocr_digits(ink, tesseract, mode="8", alphabet="1234Zz" if color == "cyan" else None)
+    except subprocess.SubprocessError:
+        return None
+    # In the cyan round-number crop, Tesseract reads the stylized 2 as Z or zZ.
+    if color == "cyan" and label and label.lower() in {"z", "zz"}:
+        return 2
+    return int(label) if label and label.isdecimal() and len(label) <= 2 else None
 
 
 def dominant_indicator(image, regions, color, threshold):
@@ -276,10 +371,32 @@ def dominant_indicator(image, regions, color, threshold):
     return label if score > threshold and score > fractions[1][0] * 2 else None
 
 
+def visible_riichi_sticks(image):
+    seats = []
+    for seat, region in STICK_REGIONS.items():
+        pixels = np.asarray(image.crop(region), dtype=np.int16)
+        brightest, darkest = pixels.max(axis=2), pixels.min(axis=2)
+        foreground = ((brightest - darkest >= 40) & (brightest >= 115)) | (darkest >= 140)
+        axis = 1 if seat in {"right", "left"} else 0
+        coverage = float((foreground.sum(axis=axis) >= 3).mean())
+        density = float(foreground.mean())
+        if (density >= .10 and coverage >= .49) or (density >= .075 and coverage >= .62):
+            seats.append(seat)
+    return seats
+
+
 def table_fields(image, number_bank, wind_bank, tesseract, pool, counters=COUNTERS):
     fields = read_scoreboard(image, tesseract, pool)
     for key, (region, color, _) in counters.items():
-        fields[key] = match_symbol(normalized_symbol(image.crop(region), color), number_bank[key], .20)
+        cutoff = .14 if key in WHITE_COUNTERS else .20
+        fields[key] = match_symbol(normalized_symbol(image.crop(region), color), number_bank[key], cutoff)
+    missing = {key: pool.submit(read_counter, image, box, tesseract)
+               for key, box in WHITE_COUNTERS.items() if fields[key] is None}
+    if fields["kyoku"] is None:
+        missing["kyoku"] = pool.submit(read_counter, image, counters["kyoku"][0], tesseract, color="cyan")
+    fields.update({key: task.result() for key, task in missing.items()})
+    if fields["kyoku"] not in (1, 2, 3, 4):
+        fields["kyoku"] = None
     wind = match_symbol(normalized_symbol(image.crop(WIND_REGION), "cyan"), wind_bank, .18)
     fields["round"] = f"{wind}{fields['kyoku']}局" if fields["kyoku"] is not None and wind is not None else None
     fields["dealer"] = dominant_indicator(image, WIND_CORNERS, "red", .14)
@@ -298,7 +415,7 @@ def consistency_checks(result):
     for melds in result["melds"].values():
         for meld in melds:
             visible.extend(meld["tiles"])
-    if None in visible or result["hand"] is None or None in result["closed_tile_counts"].values():
+    if None in visible or result["hand"] is None:
         issues.append("unread_tiles")
     counts = Counter(tile.removesuffix("r") for tile in visible if tile is not None)
     if any(value > 4 for value in counts.values()):
@@ -307,7 +424,8 @@ def consistency_checks(result):
         standing_count = 13 - 3 * len(result["melds"]["self"])
         if len(own) not in (standing_count, standing_count + 1):
             issues.append("hand_and_meld_count_conflict")
-    if result["riichi_sticks"] is not None and sum(result["scores"].values()) + 1000 * result["riichi_sticks"] != 100000:
+    scores = result["scores"].values()
+    if result["riichi_sticks"] is not None and None not in scores and sum(scores) + 1000 * result["riichi_sticks"] != 100000:
         issues.append("score_and_riichi_stick_total_conflict")
     return issues
 
@@ -318,6 +436,9 @@ class TableReader:
     def __init__(self, reference_root, tesseract, excluded=None):
         templates = template_bank(references(reference_root, excluded or set()))
         self.templates = templates
+        missing = TILE_CODES - set(templates.labels)
+        if missing and not excluded:
+            warnings.warn(f"校准缺少牌面样本 · {', '.join(sorted(missing))}", stacklevel=2)
         self.tesseract = tesseract
         config = read_calibration(reference_root)
         overrides = config.get("numbers", {})
@@ -326,12 +447,17 @@ class TableReader:
             for name, (box, color, known) in COUNTERS.items()
         }
         self.numbers = number_templates(reference_root, self.counters)
-        self.winds = [(wind, normalized_symbol(open_frame(reference_root / name).crop(WIND_REGION), "cyan"))
-                      for wind, name in config.get("round_winds", WIND_TEMPLATES).items()]
+        self.winds = []
+        frames = {}
+        for wind, paths in {**WIND_TEMPLATES, **config.get("round_winds", {})}.items():
+            candidates = reference_symbols(reference_root, paths, WIND_REGION, "cyan", frames)
+            if not candidates:
+                fallback = [name for name in WIND_TEMPLATES.get(wind, ()) if (reference_root / name).is_file()]
+                candidates = reference_symbols(reference_root, fallback, WIND_REGION, "cyan", frames)
+            self.winds.extend((wind, symbol) for symbol in candidates)
         self.meld_reader = MeldReader(templates)
         self.pool = ThreadPoolExecutor(max_workers=5)
         self.previous_round = None
-        self.previous_remaining = None
 
     def __enter__(self):
         return self
@@ -340,27 +466,43 @@ class TableReader:
         self.pool.shutdown(cancel_futures=True)
         self.meld_reader.__exit__(exc_type, exc, traceback)
 
+    def reset(self):
+        self.meld_reader.reset()
+        self.previous_round = None
+
     def read(self, image, name=None):
         table = table_fields(image, self.numbers, self.winds, self.tesseract, self.pool, self.counters)
-        stable = table["remaining_tiles"] is not None and all(value is not None for value in table["scores"].values())
-        result = {"image": name, "status": "visible" if stable else "unavailable", **table}
-        if not stable:
-            return result
+        scores = table["scores"].values()
+        if table["round"] is None and sum(value is not None for value in scores) < 3:
+            return {"image": name, "status": "unavailable", **table}
+        table["riichi_sticks_ocr"] = table["riichi_sticks"]
+        missing_scores = [seat for seat, value in table["scores"].items() if value is None]
+        if len(missing_scores) == 1 and table["riichi_sticks"] is not None:
+            known_score = sum(score for score in scores if score is not None)
+            inferred_score = 100000 - 1000 * table["riichi_sticks"] - known_score
+            if -100000 < inferred_score <= 100000:
+                table["scores"][missing_scores[0]] = inferred_score
+        if None not in scores:
+            unpaid = 100000 - sum(scores)
+            if unpaid >= 0 and unpaid % 1000 == 0:
+                table["riichi_sticks"] = unpaid // 1000
+        result = {"image": name, "status": "visible", **table}
         result.update(read_hand(image, self.templates))
         result["rivers"] = read_rivers(image, self.templates)
         result["dora_indicators"] = read_dora(image, self.templates)
         round_key = (table["round"], table["honba"], table["dealer"])
-        remaining = table["remaining_tiles"]
-        if round_key != self.previous_round or (self.previous_remaining is not None and remaining > self.previous_remaining):
+        if None not in round_key and round_key != self.previous_round:
             self.meld_reader.reset()
-        self.previous_round, self.previous_remaining = round_key, remaining
+            self.previous_round = round_key
         counts = infer_meld_counts(image, result["hand"], result["drawn_slot"])
+        result["meld_counts"] = counts
         result["melds"] = self.meld_reader.read(image, counts)
         result["closed_tile_counts"] = read_closed_counts(
             image, result["melds"], result["active_seat"], result["hand"], result["drawn_slot"]
         )
         result["riichi"] = {seat: any(tile["riichi"] for tile in river)
                             for seat, river in result["rivers"].items()}
+        result["riichi_stick_seats"] = visible_riichi_sticks(image) if table["riichi_sticks"] else []
         result["checks"] = consistency_checks(result)
         if result["checks"]:
             result["status"] = "inconclusive"

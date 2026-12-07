@@ -1,21 +1,58 @@
-"""Capture only the user's Edge Mahjong Soul window and send frames through stdout."""
+"""Capture the Mahjong Soul desktop client or Edge window through stdout."""
 
 import argparse
 from pathlib import Path
-import struct
 import sys
 import time
 
-import cv2
-
-HEADER = struct.Struct("<IQ")
+from capture_protocol import HEADER
 
 
-def packet(payload, stamp):
+def packet(payload, stamp, hwnd=0):
     stream = sys.stdout.buffer
-    stream.write(HEADER.pack(len(payload), stamp))
+    stream.write(HEADER.pack(len(payload), stamp, hwnd))
     stream.write(payload)
     stream.flush()
+
+
+def game_window(capture, previous):
+    gui = capture.win32gui
+    names = capture._snapshot_process_names()
+
+    def eligible(hwnd):
+        try:
+            if not hwnd or not gui.IsWindowVisible(hwnd) or gui.IsIconic(hwnd):
+                return False
+            _, pid = capture.win32process.GetWindowThreadProcessId(hwnd)
+            process = names.get(pid, "").casefold()
+            title = gui.GetWindowText(hwnd).casefold()
+            native = process in {"jantama_mahjongsoul.exe", "jantama_mahjongsoul"}
+            browser = process in {"msedge.exe", "msedge"} and any(
+                name in title for name in ("雀魂", "mahjong soul", "mahjongsoul", "jantama")
+            )
+            if not (native or browser) or capture._is_window_cloaked(hwnd):
+                return False
+            left, top, right, bottom = gui.GetClientRect(hwnd)
+            return right - left >= 320 and bottom - top >= 200
+        except gui.error:
+            return False
+
+    for hwnd in (gui.GetForegroundWindow(), previous):
+        if eligible(hwnd):
+            return hwnd
+
+    if previous and gui.IsWindow(previous):
+        return 0
+
+    candidates = []
+
+    def collect(hwnd, _):
+        if eligible(hwnd):
+            candidates.append(hwnd)
+        return True
+
+    gui.EnumWindows(collect, None)
+    return candidates[0] if candidates else 0
 
 
 def main():
@@ -30,9 +67,13 @@ def main():
             time.sleep(1)
         return
 
-    sys.path.insert(0, str(args.capture_root))
-    from mahjongsoul_advisor import find_mahjong_window, capture_window_client_bgr
+    import cv2
 
+    sys.path.insert(0, str(args.capture_root))
+    import mahjongsoul_advisor as capture
+
+    capture.enable_dpi_awareness()
+    hwnd = 0
     next_sample = time.monotonic()
     while True:
         time.sleep(max(0, next_sample - time.monotonic()))
@@ -40,15 +81,17 @@ def main():
         stamp = time.time_ns()
         next_sample = start + 1
         try:
-            hwnd, title, process = find_mahjong_window("雀魂")
-            if process.casefold() not in {"msedge.exe", "msedge"} or "雀魂" not in title:
+            target = game_window(capture, hwnd)
+            if not target:
                 packet(b"", stamp)
                 continue
-            frame = capture_window_client_bgr(hwnd, avoid_glare=False)
+            hwnd = target
+            frame = capture.capture_window_client_bgr(hwnd, avoid_glare=False)
             ok, encoded = cv2.imencode(".png", frame, [cv2.IMWRITE_PNG_COMPRESSION, 1])
-            packet(encoded.tobytes() if ok else b"", stamp)
-        except RuntimeError:
-            packet(b"", stamp)
+            packet(encoded.tobytes() if ok else b"", stamp, hwnd)
+        except (RuntimeError, capture.win32gui.error):
+            packet(b"", stamp, hwnd)
+
 
 
 if __name__ == "__main__":

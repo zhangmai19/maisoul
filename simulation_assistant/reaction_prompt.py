@@ -3,6 +3,7 @@
 import numpy as np
 
 BUTTON_BOX = (1218, 773, 1382, 844)
+ACTION_BAR = (1030, 742, 1580, 882)
 
 
 def button_ink(image):
@@ -16,17 +17,14 @@ def skip_reference(image):
 
 
 def has_reaction_prompt(image, reference):
-    left, top, right, bottom = BUTTON_BOX
-    pad_x, pad_y = 20, 8
-    ink = button_ink(image.crop((left-pad_x, top-pad_y, right+pad_x, bottom+pad_y)))
+    ink = button_ink(image.crop(ACTION_BAR))
     height, width = reference.shape
-    for offset_y in (0, -2, 2, -5, 5, -8, 8):
-        y = pad_y + offset_y
-        for offset_x in (0, -2, 2, -5, 5, -9, 9, -15, 15, -20, 20):
-            x = pad_x + offset_x
-            candidate = ink[y:y+height, x:x+width]
-            shared = np.count_nonzero(reference & candidate)
-            combined = np.count_nonzero(reference | candidate)
-            if combined and shared / combined >= .58:
-                return True
-    return False
+    reference_size = np.count_nonzero(reference)
+    if not reference_size or not ink.any():
+        return False
+    overlap = np.fft.irfft2(np.fft.rfft2(ink) * np.fft.rfft2(reference, s=ink.shape, axes=(0, 1)).conj(),
+                            s=ink.shape, axes=(0, 1))
+    shared = overlap[:ink.shape[0]-height+1, :ink.shape[1]-width+1]
+    integral = np.pad(ink.cumsum(axis=0).cumsum(axis=1), ((1, 0), (1, 0)))
+    window = integral[height:, width:] - integral[:-height, width:] - integral[height:, :-width] + integral[:-height, :-width]
+    return bool(np.any(shared >= .58 * (window + reference_size - shared)))

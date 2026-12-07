@@ -1,8 +1,14 @@
 # maisoul
 
-面向雀魂四人人机练习的读屏和置顶助手。Windows 端采集 Edge 的雀魂窗口，WSL 端读取手牌、四家牌河、副露、宝牌指示牌和记分板，本机的 Mortal-S42 对已同步的合法动作评分。置顶窗口展示前三项模型偏好权重，支持出牌和来自其他玩家弃牌的吃、碰、杠、荣和与跳过选择。
+面向雀魂四人麻将的读屏和置顶助手。Windows 端采集雀魂客户端或 Edge 中的雀魂窗口，WSL 端读取手牌、四家牌河、副露、宝牌指示牌和记分板，本机的 Mortal-S42 对已同步的合法动作评分。置顶窗口显示前三项切牌和当前可选的立直、吃、碰、杠、和牌与跳过，并提示哪家已立直。横置牌暂时看不清时，也会用扣分和供托的变化补认立直。
 
-识别器会先数暗手，以跳过确认无副露的座位；副露组数相同时检查已知牌块和叠牌。当前决策已确认后，短暂遮挡时保留建议，观察到下一次决策再更新。开局进入全屏桌面后即可同步。
+识别器会先数暗手，以跳过确认无副露的座位；副露组数相同时检查已知牌块和叠牌。切出、最小化或短暂遮挡时保留已同步的牌局和建议。回到同一窗口后，漏看的出牌优先按摸切补录，新识别出的副露放在最早能与当前牌面对上的位置。实际用默认值补过动作时，置顶窗口会标注“本局已补录”。历史暂时对不上时，切牌按向听和有效进张排序，能确认手牌及来源的副露则可用局部牌面估算 Mortal 权重。对手立直以实际立直棒、分数与供托变化或手动确认为准。采集或识别进程中断后会自动重连。
+
+手牌、弃牌、宝牌指示牌或副露读不清，以及立直座位无法确定时，置顶窗可能显示确认问题。可以点选、输入牌名或跳过。确认前照常给出已有建议，确认后会用当前小局保存的读屏记录重新同步。
+
+牌河按每行可见的牌缝重新定位，横牌按实际宽度调整之后的牌位。本场和供托的数字模板无法匹配时会改用数字识别。开局本场暂时读不到时会保留当前牌局并尝试同步，读到真实数值后会更新模型记录。
+
+「跳过」按钮的校准图可以省略，此时助手仍可根据牌局动作检查副露。局数模板缺失时可以用数字识别补读。场风默认提供东和南的模板，其他场风可以通过 `round_winds` 加入对应截图。不同桌面主题、牌背和桌面比例需要用相应的实图验证。
 
 ## 取齐源码
 
@@ -35,7 +41,7 @@ python3 tools/source_backup.py restore /mnt/d/maisoul-backups/source-f6d8eaf
 
 ## Windows + WSL 运行
 
-1. 准备 Edge、Git、WSL Ubuntu，以及 Windows Python。已经有 `D:\konten-dojo` 和 `D:\majlearn\mahjongsoul-WhatShould-I-Play` 环境时，启动器会复用已有的 `.venv` 和权重，代码从仓库的 `vendor/` 加载。
+1. 准备雀魂客户端或 Edge、Git、WSL Ubuntu，以及 Windows Python。已经有 `D:\konten-dojo` 和 `D:\majlearn\mahjongsoul-WhatShould-I-Play` 环境时，启动器会复用已有的 `.venv` 和权重，代码从仓库的 `vendor/` 加载。
 2. 新安装时可以在 Windows PowerShell 中准备仓库内的运行环境。Torch 的 GPU 环境及 Mortal-S42 权重按 `vendor/konten-dojo` 的说明准备。
 
    ```powershell
@@ -56,7 +62,7 @@ python3 tools/source_backup.py restore /mnt/d/maisoul-backups/source-f6d8eaf
    ```
 
    助手优先使用仓库里的 WSL `.venv/bin/python`，其次使用发行版的 `python3`。
-4. 双击 `start-simulation.bat`。用 Edge 按 `F11`，打开四人人机并从起手牌开始。窗口的关闭按钮可结束采集和模型进程。
+4. 双击 `start-simulation.bat`。将雀魂客户端设为全屏，或在 Edge 中按 `F11`。进入四人牌桌并从起手牌开始。两个窗口都打开时，优先采集前台的雀魂窗口。窗口的关闭按钮可结束采集和模型进程。
 
 在 Windows 命令行可以通过 `MAISOUL_DATA`、`MAISOUL_DOJO`、`MAISOUL_CAPTURE` 和 `MAISOUL_DISTRO` 调整数据目录、两个运行环境和 WSL 发行版。识别和推理在本机完成，各动作百分比表示模型偏好权重。
 
@@ -65,7 +71,7 @@ python3 tools/source_backup.py restore /mnt/d/maisoul-backups/source-f6d8eaf
 截图和标注保存在本地数据目录。当前识别区域按 16∶9 的四人桌标定，和桌布、牌面、分辨率有关。已有 `D:\majlearn` 样本可以直接使用。新环境可参照 `examples/` 建立自己的校准：
 
 - 给清晰截图建立 `hand_labels.json`，列出自家按屏幕顺序排列的手牌和独立摸牌。可选的 `replay_group` 用于留出同一牌谱的样本。
-- 用 `calibration.json` 标明局数字形、场风、立直棒计数、本场计数、四人人机房间名及「跳过」按钮的参考截图。路径相对于本地数据目录。
+- 用 `calibration.json` 标明局数字形、场风、立直棒计数、本场计数及「跳过」按钮的参考截图。路径相对于本地数据目录。可用 `reaction_references` 列出多张按钮截图。
 - 可选的 `river_labels.json` 给牌河模板增加样本，结构为文件名、座位、各行由空格分隔的牌名。也可在 `extra_tiles` 指定额外牌面裁块，包含 `tile`、`source`、`box` 和可选的 `rotate`。区域来源可以是 `image`、`river` 或 `meld`，后两者还需要座位，牌河另需从 0 开始的行号。
 
 ## 测试与离线验收

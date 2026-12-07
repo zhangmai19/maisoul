@@ -4,7 +4,7 @@ import ctypes
 from ctypes import wintypes
 
 
-def configure_overlay(root):
+def configure_overlay(root, *, accept_keyboard=False):
     root.update_idletasks()
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     user32.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
@@ -27,7 +27,8 @@ def configure_overlay(root):
     user32.SetWindowPos.restype = wintypes.BOOL
 
     current = user32.GetWindowLongPtrW(top, -20)  # GWL_EXSTYLE
-    user32.SetWindowLongPtrW(top, -20, current | 0x08000000)  # WS_EX_NOACTIVATE
+    no_activate = 0x08000000  # WS_EX_NOACTIVATE
+    user32.SetWindowLongPtrW(top, -20, current & ~no_activate if accept_keyboard else current | no_activate)
     user32.SetWindowPos(top, wintypes.HWND(-1), 0, 0, 0, 0, 0x33)  # No move, resize or activate.
     affinity = wintypes.DWORD()
     return bool(user32.SetWindowDisplayAffinity(top, 0x11)

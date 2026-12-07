@@ -5,36 +5,15 @@ import io
 import json
 from pathlib import Path
 import shutil
-import struct
+import subprocess
 import sys
 
-import numpy as np
 from PIL import Image
 
+from capture_protocol import HEADER
 from reaction_prompt import has_reaction_prompt, skip_reference
 
 BASE = Path(__file__).resolve().parent.parent
-HEADER = struct.Struct("<IQ")
-MODE_BOX = (24, 186, 292, 227)
-
-
-def banner(image):
-    pixels = np.asarray(image.crop(MODE_BOX), dtype=np.int16)
-    red, green, blue = pixels.transpose(2, 0, 1)
-    return (red > 145) & (green > 83) & (green - blue > 25) & (red - blue > 48)
-
-
-def is_bot_room(image, reference):
-    observed = banner(image)
-    # The four-player bot room label stays in this corner throughout play.
-    for dy in (0, -1, 1, -2, 2):
-        for dx in (0, -1, 1, -2, 2):
-            shifted = np.roll(observed, (dy, dx), axis=(0, 1))
-            shared = np.count_nonzero(reference & shifted)
-            combined = np.count_nonzero(reference | shifted)
-            if combined and shared / combined >= .75:
-                return True
-    return False
 
 
 def main():
@@ -47,19 +26,35 @@ def main():
 
     data = args.references or args.root
     config = read_calibration(data)
-    reference_dir = "live-recognition-sample/edge-mgzk0xz7"
-    known_room = banner(open_frame(data / config.get("room_reference", f"{reference_dir}/02.png")))
-    skip_button = skip_reference(open_frame(data / config.get("reaction_reference", f"{reference_dir}/12.png")))
+    default_reference = config.get("reaction_reference", "live-recognition-sample/edge-mgzk0xz7/12.png")
+    paths = config.get("reaction_references", [default_reference]) or []
+    if isinstance(paths, str):
+        paths = [paths]
+    reactions = []
+    for path in paths:
+        if not path:
+            continue
+        try:
+            template = skip_reference(open_frame(data / path))
+        except (OSError, ValueError) as error:
+            print(f"已跳过不可用的跳过按钮样本 {path} · {error}", file=sys.stderr)
+        else:
+            if template.any():
+                reactions.append(template)
     tesseract = shutil.which("tesseract")
     if tesseract is None:
         raise RuntimeError("Tesseract was not found in WSL.")
+    previous_source = 0
     with TableReader(data, tesseract) as reader:
         while header := sys.stdin.buffer.read(HEADER.size):
             if len(header) != HEADER.size:
                 raise EOFError("Incomplete capture header")
-            length, captured = HEADER.unpack(header)
+            length, captured, hwnd = HEADER.unpack(header)
+            if hwnd and hwnd != previous_source:
+                reader.reset()
+                previous_source = hwnd
             if length == 0:
-                response = {"status": "waiting", "message": "请打开雀魂网页端"}
+                response = {"status": "waiting", "message": "请打开雀魂客户端或 Edge 里的雀魂"}
             else:
                 if length > 10 * 1024 * 1024:
                     raise ValueError("Capture packet is too large")
@@ -69,14 +64,14 @@ def main():
                 try:
                     with Image.open(io.BytesIO(data)) as source:
                         frame = normalize_frame(source)
-                    if is_bot_room(frame, known_room):
-                        response = reader.read(frame)
-                        response["reaction_prompt"] = has_reaction_prompt(frame, skip_button)
-                    else:
-                        response = {"status": "waiting", "message": "等待全屏的四人人机模拟"}
-                except ValueError:
+                    response = reader.read(frame)
+                    response["reaction_prompt"] = any(has_reaction_prompt(frame, template) for template in reactions)
+                except (OSError, ValueError):
                     response = {"status": "waiting", "message": "等待全屏牌桌"}
+                except subprocess.SubprocessError:
+                    response = {"status": "waiting", "message": "等待清晰牌面"}
             response["captured_ns"] = captured
+            response["source_hwnd"] = hwnd
             print(json.dumps(response, ensure_ascii=False), flush=True)
 
 

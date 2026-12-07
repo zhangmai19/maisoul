@@ -5,8 +5,9 @@ import os
 from pathlib import Path
 import unittest
 
-from advice import AdviceSession
+from advice import AdviceSession, format_options
 from round_tracker import SEATS
+from snapshot_advice import snapshot_discards, snapshot_reactions
 
 ROOT = Path(os.getenv("MAISOUL_DATA", Path(__file__).resolve().parent.parent / "data"))
 
@@ -26,7 +27,171 @@ def choices(history):
     return [candidate("dahai", "切 九万", 100, "9m")]
 
 
+def gap_opening(hand):
+    empty = {seat: [] for seat in SEATS}
+    return {"status": "visible", "source_hwnd": 1, "round": "东1局", "honba": 0,
+            "dealer": "self", "remaining_tiles": 70, "riichi_sticks": 0,
+            "scores": dict.fromkeys(SEATS, 25000), "dora_indicators": ["1s"],
+            "hand": hand, "rivers": empty, "melds": empty}
+
+
+def rivers(*rows):
+    return {seat: [{"pai": tile, "riichi": False} for tile in tiles.split()]
+            for seat, tiles in zip(SEATS, rows)}
+
+
 class AdviceTests(unittest.TestCase):
+    def test_unchanged_table_can_reuse_the_round_and_dealer_during_ocr_gaps(self):
+        hand = "1m 2m 3m 4m 6m 7p 8p 1s 2s 4s F F C".split()
+        opening = {**gap_opening(hand), "dealer": "left"}
+        session = AdviceSession(choices, {})
+        session.update(opening)
+        left_throw = {**opening, "remaining_tiles": 69, "rivers": rivers("", "", "", "1p")}
+        session.update(left_throw)
+        status, options = session.update({**left_throw, "round": None, "kyoku": 1, "dealer": None,
+                                          "remaining_tiles": 68, "drawn": "9m"})
+        self.assertEqual(status, "你的出牌回合")
+        self.assertIn("prob", options[0])
+        self.assertEqual(session.tracker.key, ("东1局", 0, 3))
+
+    def test_single_score_ocr_error_does_not_break_the_round(self):
+        hand = "1m 2m 3m 4m 6m 7p 8p 1s 2s 4s F F C".split()
+        opening = gap_opening(hand)
+        session = AdviceSession(choices, {})
+        session.update(opening)
+        current = {**opening, "status": "inconclusive", "checks": ["score_and_riichi_stick_total_conflict"],
+                   "scores": {**opening["scores"], "left": 25900}, "riichi_sticks_ocr": 0,
+                   "drawn": "9m", "remaining_tiles": 69, "active_seat": "self"}
+        status, options = session.update(current)
+        self.assertEqual(status, "你的出牌回合")
+        self.assertIn("prob", options[0])
+        self.assertFalse(session.tracker.inferred_history)
+        self.assertEqual(session.tracker.position.scores, (25000,) * 4)
+
+    def test_missing_honba_is_corrected_without_losing_the_opening(self):
+        hand = "1m 2m 3m 4m 6m 7p 8p 1s 2s 4s F F C".split()
+        session = AdviceSession(choices, {})
+        opening = {**gap_opening(hand), "round": "南3局", "honba": None}
+        session.update(opening)
+        current = {**opening, "remaining_tiles": 69, "active_seat": "self", "drawn": "9m"}
+        self.assertEqual(session.update(current)[0], "你的出牌回合")
+        self.assertTrue(session.tracker.honba_provisional)
+        self.assertTrue(session.tracker.inferred_history)
+
+        self.assertEqual(session.update({**current, "honba": 4})[0], "你的出牌回合")
+        self.assertIsNone(session.tracker.observe(current))
+        self.assertEqual(session.tracker.history[1]["honba"], 4)
+        self.assertEqual(session.tracker.history[-1]["pai"], "9m")
+        self.assertFalse(session.tracker.inferred_history)
+
+    def test_first_frame_with_fourteen_sorted_tiles_can_start_the_model(self):
+        hand = "1m 2m 3m 4m 6m 7p 8p 1s 2s 4s F F C".split()
+        opening = gap_opening(hand)
+        session = AdviceSession(choices, {})
+        drawn = {**opening, "remaining_tiles": 69, "active_seat": None, "hand": [*hand, "9m"]}
+        status, options = session.update(drawn)
+        self.assertEqual(status, "你的出牌回合")
+        self.assertIn("prob", options[0])
+        self.assertTrue(session.tracker.inferred_history)
+        session.update({**opening, "remaining_tiles": 69, "drawn": "F", "hand": [*hand[:-2], "9m", "C"]})
+        self.assertEqual(session.tracker.history[-1]["pai"], "F")
+
+    def test_previously_confirmed_river_tile_survives_a_later_unread_crop(self):
+        hand = "1m 2m 3m 4m 6m 7p 8p 1s 2s 4s F F C".split()
+        opening = {**gap_opening(hand), "dealer": "left"}
+        session = AdviceSession(choices, {})
+        session.update(opening)
+        session.update({**opening, "remaining_tiles": 69, "rivers": rivers("", "", "", "F")})
+        unread = {**opening, "status": "inconclusive", "checks": ["unread_tiles"], "remaining_tiles": 68,
+                  "drawn": "9m", "active_seat": "self",
+                  "rivers": {**opening["rivers"], "left": [{"pai": None, "riichi": False}]}}
+        self.assertEqual(session.update(unread)[0], "你的出牌回合")
+        self.assertEqual(session.tracker.position.rivers[3], (("F", False),))
+        self.assertFalse(session.tracker.inferred_history)
+
+    def test_special_options_have_their_own_rows(self):
+        discards = [candidate("dahai", f"切 {n}万", 15, f"{n}m") for n in range(1, 6)]
+        extras = [candidate("reach", "立直", 1), candidate("ankan", "杠", 0, consumed=["F"] * 4),
+                  candidate("kakan", "杠", 0, "5pr", ["5p"] * 3)]
+        options = format_options(discards + extras, "discard", {"F": "发", "5pr": "赤五筒"})
+        self.assertEqual([item["label"] for item in options],
+                         ["切 1万", "切 2万", "切 3万", "立直", "暗杠 发", "加杠 赤五筒"])
+
+        reactions = [candidate("pon", "碰", 92, "5m"), candidate("none", "跳过", 4),
+                     candidate("chi", "吃", 3, "5m", ["4m", "6m"]), candidate("daiminkan", "杠", 1, "5m")]
+        self.assertEqual([item["label"] for item in format_options(reactions, "reaction", {})],
+                         ["碰 5m", "跳过", "吃 4m、5m、6m", "杠 5m"])
+
+    def test_reaction_choices_when_scoreboard_is_unreadable(self):
+        hand = "1m 2m 3m 3m 3m 4m 5m 2p 3p 4p 6s E E".split()
+        opening = gap_opening(hand)
+        names = {tile: tile for tile in hand}
+        session = AdviceSession(choices, names, lambda reading: snapshot_reactions(reading, names))
+        reading = {**opening, "status": "inconclusive", "reaction_prompt": True, "active_seat": "left",
+                   "remaining_tiles": 68, "rivers": rivers("", "", "", "3m")}
+        status, options = session.update(reading)
+        self.assertEqual(status, "副露选择")
+        self.assertTrue(session.snapshot_active)
+        self.assertEqual({option["label"] for option in options},
+                         {"吃 1m、2m、3m", "吃 2m、3m、4m", "吃 3m、4m、5m", "碰 3m", "杠 3m", "跳过"})
+
+    def test_opponent_riichi_survives_missed_sideways_tile(self):
+        hand = "1m 2m 3m 4m 6m 7p 8p 1s 2s 4s F F C".split()
+        opening = {**gap_opening(hand), "dealer": "left"}
+        session = AdviceSession(choices, {})
+        session.update(opening)
+        session.update({**opening, "remaining_tiles": 69, "active_seat": "left"})
+        waiting_flag = {**opening, "remaining_tiles": 69, "rivers": rivers("", "", "", "9p"),
+                        "scores": {**opening["scores"], "left": 24000}, "riichi_sticks": 1}
+        session.update(waiting_flag)
+        self.assertEqual(session.opponent_riichi, ["left"])
+        self.assertTrue(session.tracker.synchronized)
+        self.assertEqual([event["type"] for event in session.tracker.history[-3:]],
+                         ["reach", "dahai", "reach_accepted"])
+        session.update(waiting_flag)
+        self.assertEqual(session.opponent_riichi, ["left"])
+        session.update({**opening, "round": "东2局"})
+        self.assertFalse(session.opponent_riichi)
+
+    def test_sideways_read_without_a_payment_or_stick_does_not_mark_riichi(self):
+        hand = "1m 2m 3m 4m 6m 7p 8p 1s 2s 4s F F C".split()
+        opening = {**gap_opening(hand), "dealer": "left", "riichi_sticks": 1}
+        session = AdviceSession(choices, {})
+        session.update(opening)
+        sideways = rivers("", "", "", "9p")
+        sideways["left"][0]["riichi"] = True
+        reading = {**opening, "remaining_tiles": 69, "rivers": sideways, "riichi": {"left": True},
+                   "riichi_stick_seats": []}
+        for _ in range(3):
+            session.update(reading)
+        self.assertFalse(session.opponent_riichi)
+        self.assertFalse(any(event["type"] == "reach" for event in session.tracker.history))
+        session.update({**reading, "riichi_sticks": 2, "riichi_sticks_ocr": 1,
+                        "scores": {**reading["scores"], "left": 24000}})
+        self.assertFalse(session.opponent_riichi)
+
+    def test_blurry_frame_and_deterministic_wall_recovery_do_not_mark_inferred_history(self):
+        hand = "1m 2m 3m 4m 6m 7p 8p 1s 2s 4s F F C".split()
+        opening = gap_opening(hand)
+        session = AdviceSession(choices, {})
+        session.update(opening)
+        session.update({"status": "waiting", "message": "等待画面"})
+        status, options = session.update({**opening, "remaining_tiles": 61, "drawn": "9m", "active_seat": "self"})
+        self.assertEqual(status, "你的出牌回合")
+        self.assertTrue(options)
+        self.assertEqual(session.tracker.position.remaining, 69)
+        self.assertFalse(session.tracker.inferred_history)
+
+    def test_model_reaction_probabilities_do_not_depend_on_the_skip_button(self):
+        hand = "1m 2m 3m 4m 6m 7p 8p 1s 2s 4s F F C".split()
+        opening = {**gap_opening(hand), "dealer": "left"}
+        session = AdviceSession(choices, {"F": "发"})
+        session.update(opening)
+        status, options = session.update({**opening, "remaining_tiles": 69, "reaction_prompt": False,
+                                          "rivers": rivers("", "", "", "F")})
+        self.assertEqual(status, "副露选择")
+        self.assertEqual(options, [{"label": "碰 发", "prob": 82}, {"label": "跳过", "prob": 18}])
+
     def test_hold_confirmed_decisions_until_an_action_advances(self):
         hand = "1m 2m 3m 4m 6m 7p 8p 1s 2s 4s F F C".split()
         empty = {seat: [] for seat in SEATS}
@@ -69,8 +234,12 @@ class AdviceTests(unittest.TestCase):
         advice.update(rows[0])
         status, shown = advice.update(rows[1])
         self.assertEqual(status, "你的出牌回合")
+        history = advice.tracker.history
         for _ in range(5):
             self.assertEqual(advice.update({"status": "inconclusive"})[1], shown)
+        for _ in range(60):
+            self.assertEqual(advice.update({"status": "waiting", "message": "等待牌面"})[1], shown)
+        self.assertEqual(advice.tracker.history, history)
 
         self.assertEqual(advice.update(rows[8])[1], [])
         status, shown = advice.update({**rows[11], "reaction_prompt": True})
@@ -86,6 +255,132 @@ class AdviceTests(unittest.TestCase):
         status, shown = advice.update(rows[19])
         self.assertEqual(status, "你的出牌回合")
         self.assertEqual([option["label"] for option in shown], ["切 九万"])
+
+    def test_resume_after_more_than_two_unseen_turns_without_calls(self):
+        hand = "1m 2m 3m 4m 6m 7p 8p 1s 2s 4s F F C".split()
+        opening = gap_opening(hand)
+        known_draw = {**opening, "remaining_tiles": 69, "active_seat": "self", "drawn": "9m"}
+        visible_rivers = rivers("9m 3p 4p", "1p 2p 3s", "5s 6s 7s", "2m 5m 7m")
+        returned = {**known_draw, "remaining_tiles": 57, "rivers": visible_rivers, "drawn": "N"}
+        advice = AdviceSession(choices, {})
+        self.assertEqual(advice.update(known_draw)[0], "你的出牌回合")
+        for _ in range(60):
+            advice.update({"status": "waiting", "message": "等待牌面"})
+
+        status, options = advice.update(returned)
+        self.assertEqual(status, "你的出牌回合")
+        self.assertTrue(options)
+        own_draws = [event["pai"] for event in advice.tracker.history
+                     if event["type"] == "tsumo" and event["actor"] == 0]
+        self.assertEqual(own_draws, ["9m", "3p", "4p", "N"])
+
+    def test_prefer_tsumogiri_for_ambiguous_draw_order(self):
+        hand = "1m 2m 3m 4m 6m 7p 8p 1s 2s 4s F F C".split()
+        opening = gap_opening(hand)
+        known_draw = {**opening, "remaining_tiles": 69, "active_seat": "self", "drawn": "9m"}
+        returned = {**known_draw, "remaining_tiles": 57, "drawn": "N",
+                    "rivers": rivers("9m 1m 2m", "1p 2p 3s", "5s 6s 7s", "2m 5m 7m")}
+        advice = AdviceSession(choices, {})
+        advice.update(known_draw)
+        status, options = advice.update(returned)
+        self.assertEqual(status, "你的出牌回合")
+        self.assertTrue(options)
+        self.assertTrue(advice.tracker.inferred_history)
+        history = advice.tracker.history
+        self.assertTrue(all(event["tsumogiri"] for event in history if event["type"] == "dahai"))
+        self.assertTrue(all(event["pai"] == "?" for event in history
+                            if event["type"] == "tsumo" and event["actor"] != 0))
+        self.assertEqual([event["pai"] for event in history
+                          if event["type"] == "tsumo" and event["actor"] == 0], ["9m", "1m", "2m", "N"])
+        advice.update({**opening, "round": "东2局"})
+        self.assertFalse(advice.tracker.inferred_history)
+
+    def test_place_missed_pon_at_earliest_consistent_discard(self):
+        hand = "1m 2m 3m 4m 6m 9m 7p 8p 1s 2s 4s F F".split()
+        opening = gap_opening(hand)
+        known_draw = {**opening, "remaining_tiles": 69, "active_seat": "self", "drawn": "3p"}
+        called = {**opening["melds"], "right": [{"type": "pon", "tiles": ["9m"] * 3,
+                                                 "from": "self", "called_idx": 0}]}
+        returned = {**known_draw, "remaining_tiles": 58, "drawn": "N", "melds": called,
+                    "hand": [tile for tile in hand if tile != "9m"] + ["P"],
+                    "rivers": rivers("3p 4p", "1p 2p 3s", "5s 6s 7s", "2m 5m 7m")}
+        advice = AdviceSession(choices, {})
+        advice.update(known_draw)
+        self.assertEqual(advice.update(returned)[0], "你的出牌回合")
+        events = advice.tracker.history[3:6]
+        self.assertEqual([(event["type"], event["actor"], event["pai"]) for event in events],
+                         [("dahai", 0, "9m"), ("pon", 1, "9m"), ("dahai", 1, "1p")])
+        self.assertFalse(events[2]["tsumogiri"])
+        self.assertTrue(advice.tracker.inferred_history)
+
+    def test_reconstruct_ankan_during_a_gap_after_riichi(self):
+        hand = "1m 1m 1m 2m 3m 4m 6p 7p 8p 1s 2s F F".split()
+        opening = gap_opening(hand)
+        known_draw = {**opening, "remaining_tiles": 69, "active_seat": "self", "drawn": "9m"}
+        visible_rivers = rivers("9m", "1p", "5s", "5m")
+        visible_rivers["self"][0]["riichi"] = True
+        melds = {**opening["melds"], "self": [{"type": "ankan", "tiles": ["1m"] * 4}]}
+        returned = {**known_draw, "remaining_tiles": 64, "drawn": "N", "melds": melds,
+                    "hand": [tile for tile in hand if tile != "1m"], "rivers": visible_rivers,
+                    "scores": {**opening["scores"], "self": 24000}, "riichi_sticks": 1,
+                    "dora_indicators": ["1s", "S"]}
+        advice = AdviceSession(choices, {})
+        advice.update(known_draw)
+        self.assertEqual(advice.update(returned)[0], "你的出牌回合")
+        self.assertEqual([event["type"] for event in advice.tracker.history[-4:]],
+                         ["tsumo", "ankan", "dora", "tsumo"])
+
+    def test_wrong_wall_count_does_not_reset_and_wrong_river_can_be_rebuilt(self):
+        opening = gap_opening("1m 2m 3m 4m 6m 7p 8p 1s 2s 4s F F C".split())
+        known_draw = {**opening, "remaining_tiles": 69, "active_seat": "self", "drawn": "9m"}
+        returned = {**known_draw, "remaining_tiles": 57, "drawn": "N",
+                    "rivers": rivers("9m 1m 2m", "1p 2p 3s", "5s 6s 7s", "2m 5m 7m")}
+        advice = AdviceSession(choices, {})
+        advice.update(known_draw)
+        self.assertEqual(advice.update(returned)[0], "你的出牌回合")
+        history = advice.tracker.history
+        options = advice.options
+
+        for misread in (65, None, 29):
+            self.assertEqual(advice.update({**returned, "remaining_tiles": misread})[1], options)
+            self.assertEqual(advice.tracker.position.remaining, 57)
+            self.assertEqual(advice.tracker.history, history)
+
+        corrected = {**returned, "rivers": rivers("9m 1m 2m", "8m 2p 3s", "5s 6s 7s", "2m 5m 7m")}
+        self.assertEqual(advice.update(corrected)[0], "你的出牌回合")
+        self.assertEqual(advice.tracker.position.rivers[1][0][0], "8m")
+        self.assertEqual(advice.tracker.history[:2], history[:2])
+
+    def test_midround_bootstrap_uses_default_discards_without_known_opening(self):
+        opening = gap_opening("1m 2m 3m 4m 6m 7p 8p 1s 2s 4s F F C".split())
+        returned = {**opening, "remaining_tiles": 57, "active_seat": "self", "drawn": "N",
+                    "rivers": rivers("9m 1m 2m", "1p 2p 3s", "5s 6s 7s", "2m 5m 7m")}
+        advice = AdviceSession(choices, {})
+        self.assertEqual(advice.update(returned)[0], "你的出牌回合")
+        self.assertTrue(advice.tracker.inferred_history)
+
+    def test_current_hand_suggestions_survive_unread_public_state(self):
+        hand = "1m 2m 3m 4m 6m 7p 8p 1s 2s 4s F F C".split()
+        opening = gap_opening(hand)
+        cleared = {**opening, "remaining_tiles": 69, "active_seat": "self", "drawn": "9m"}
+        tile_names = dict.fromkeys((*hand, "9m"), "牌")
+
+        def snapshot(reading):
+            return snapshot_discards(reading, tile_names, lambda _: [],
+                                     lambda *args, **kwargs: {"shanten": 2, "ukeire": 12})
+
+        advice = AdviceSession(choices, tile_names, snapshot)
+        status, options = advice.update({**cleared, "status": "inconclusive", "remaining_tiles": None})
+        self.assertEqual(status, "你的出牌回合")
+        self.assertTrue(advice.snapshot_active)
+        self.assertEqual(len(options), 3)
+        self.assertEqual(options[0]["detail"], "2 向听 · 12 张")
+        self.assertEqual(advice.update({"status": "waiting", "message": "等待牌面"})[1], options)
+        self.assertFalse(advice.update({**opening, "status": "inconclusive"})[1])
+
+        advice.update({**cleared, "status": "inconclusive"})
+        self.assertIn("prob", advice.update(cleared)[1][0])
+        self.assertFalse(advice.snapshot_active)
 
 
 if __name__ == "__main__":
