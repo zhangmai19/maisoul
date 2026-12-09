@@ -1,10 +1,23 @@
 """Keep model advice attached to the last confirmed decision."""
 
-from round_tracker import RoundTracker, SEATS, confirmed_screen_riichi, riichi_payments, stick_count_confirmed
+from auto_discard import Discard
+from round_tracker import (RoundTracker, SEATS, confirmed_screen_riichi, post_call_turn, riichi_payments,
+                           stick_count_confirmed)
 from reaction_context import partial_reaction_history
 from snapshot_advice import screen_hand
 
 REACTIONS = {"chi", "pon", "daiminkan", "hora"}
+
+
+def discard_scores(candidates):
+    return tuple(Discard(choice["mjai"]["pai"], choice["prob"], choice["mjai"].get("tsumogiri", False))
+                 for choice in candidates if choice["mjai"]["type"] == "dahai")
+
+
+def snapshot_key(reading):
+    river = reading.get("rivers", {}).get("self", ())
+    return (reading.get("round"), reading.get("honba"), reading.get("remaining_tiles"),
+            screen_hand(reading), tuple(entry.get("pai") for entry in river))
 
 
 def format_options(candidates, phase, tile_names):
@@ -34,8 +47,8 @@ def format_options(candidates, phase, tile_names):
         elif kind in {"ankan", "kakan"}:
             tile = action.get("pai") or action["consumed"][0]
             label = ("暗杠 " if kind == "ankan" else "加杠 ") + tile_names.get(tile, tile)
-        elif kind == "hora" and phase == "reaction":
-            label = "荣和"
+        elif kind == "hora":
+            label = "荣和" if phase == "reaction" else "自摸"
         options.append({"label": label, "prob": choice["prob"]})
     return options
 
@@ -68,7 +81,8 @@ def reaction_discard(reading, previous, verified):
 
 
 def new_reaction_discard(reading, previous):
-    if previous is None or reading.get("drawn_slot") or reading.get("drawn") or reading.get("status") not in {"visible", "inconclusive"}:
+    if (previous is None or reading.get("drawn_slot") or reading.get("drawn") or post_call_turn(reading)
+            or reading.get("status") not in {"visible", "inconclusive"}):
         return None
     added = []
     for actor, seat in enumerate(SEATS):
@@ -101,14 +115,19 @@ def prior_reaction_hand(reading, previous):
 
 
 class AdviceSession:
-    def __init__(self, evaluate, tile_names, evaluate_snapshot=None, *, estimate_reactions=False):
+    def __init__(self, evaluate, tile_names, evaluate_snapshot=None, *, estimate_reactions=False, reach_legal=None):
         self.evaluate = evaluate
         self.tile_names = tile_names
         self.evaluate_snapshot = evaluate_snapshot
         self.estimate_reactions = estimate_reactions
+        self.reach_legal = reach_legal
         self.tracker = RoundTracker()
         self.options = []
         self.last_decision = None
+        self.discard_candidates = ()
+        self.action_choice = self.action_phase = self.action_target = self.win_choice = None
+        self.reach_candidates = ()
+        self.fallback_key = None
         self.snapshot_active = False
         self.snapshot_reacting = False
         self.snapshot_position = None
@@ -121,6 +140,10 @@ class AdviceSession:
     def clear(self):
         self.options = []
         self.last_decision = None
+        self.discard_candidates = ()
+        self.action_choice = self.action_phase = self.action_target = self.win_choice = None
+        self.reach_candidates = ()
+        self.fallback_key = None
         self.snapshot_active = False
         self.snapshot_reacting = False
         self.snapshot_position = None
@@ -139,10 +162,14 @@ class AdviceSession:
         if not options or (reacting and not actual_prompt and len(options) < 2):
             return False
         self.estimated_reaction = False
+        self.action_choice = self.action_phase = self.action_target = self.win_choice = None
+        self.reach_candidates = ()
         if reacting and len(options) > 1 and self.estimate_reactions:
             history = partial_reaction_history(reading)
             if history:
-                scored = format_options(self.evaluate(history), "reaction", self.tile_names)
+                candidates = [item for item in self.evaluate(history)
+                              if item["mjai"]["type"] in REACTIONS | {"none"}]
+                scored = format_options(candidates, "reaction", self.tile_names)
                 by_label = {item["label"].replace("赤", ""): item["prob"] for item in scored}
                 for item in options:
                     prob = by_label.get(item["label"].replace("赤", ""))
@@ -157,16 +184,30 @@ class AdviceSession:
                                 item["prob"] = 100 * item["prob"] / total
                         self.estimated_reaction = True
                         options.sort(key=lambda item: -item.get("prob", -1))
+                        if scored and options[0]["label"].replace("赤", "") == scored[0]["label"].replace("赤", ""):
+                            self.set_action(candidates, "reaction", reading.get("reaction_discard"))
                 if not self.estimated_reaction:
                     for item in options:
                         item.pop("prob", None)
                         item["detail"] = "可选"
         self.last_decision = None
+        best = options[0].pop("_tile", None)
+        self.discard_candidates = (Discard(best, 100, best == reading.get("drawn")),) if best and not reacting else ()
+        self.fallback_key = snapshot_key(reading) if self.discard_candidates else None
+        for option in options:
+            option.pop("_tile", None)
         self.options = options
         self.snapshot_active = True
         self.snapshot_reacting = bool(reading.get("reaction_prompt"))
         self.snapshot_position = self.tracker.decision_position
         return True
+
+    def set_action(self, candidates, phase, target=None):
+        self.action_phase = phase
+        self.action_choice = candidates[0]["mjai"] if candidates else None
+        self.win_choice = next((choice["mjai"] for choice in candidates if choice["mjai"]["type"] == "hora"), None)
+        self.action_target = target
+        self.reach_candidates = ()
 
     def discarded_since_last_decision(self, reading):
         key, actor, phase, _, _, rivers, _ = self.last_decision[:7]
@@ -239,15 +280,21 @@ class AdviceSession:
             or self.discarded_since_last_decision(reading)
         ):
             self.clear()
+        if actual_prompt and target and self.last_decision == position and self.action_phase == "reaction":
+            # A score can be ready before the client's reaction buttons appear.
+            self.action_target = target
         if status is not None:
             if verified and verified.phase == "reaction" and verified.actor != 0:
                 if self.last_decision == position and self.options:
                     return "副露选择", self.options
                 if self.last_reaction_probe != position:
                     self.last_reaction_probe = position
-                    options = format_options(self.evaluate(self.tracker.history), "reaction", self.tile_names)
+                    candidates = [item for item in self.evaluate(self.tracker.history)
+                                  if item["mjai"]["type"] in REACTIONS | {"none"}]
+                    options = format_options(candidates, "reaction", self.tile_names)
                     if options:
                         self.options, self.last_decision = options, position
+                        self.set_action(candidates, "reaction", target)
                         self.snapshot_active = self.estimated_reaction = False
                         return "副露选择", options
             tracked_action_advanced = self.tracker.synchronized and position != self.snapshot_position
@@ -264,6 +311,8 @@ class AdviceSession:
         phase = self.tracker.position.phase
         if self.last_decision != position:
             candidates = self.evaluate(self.tracker.history)
+            if phase == "reaction":
+                candidates = [item for item in candidates if item["mjai"]["type"] in REACTIONS | {"none"}]
             options = format_options(candidates, phase, self.tile_names)
             if not options:
                 if self.use_snapshot(reading, actual_prompt=actual_prompt):
@@ -271,4 +320,13 @@ class AdviceSession:
                 return "等待可评估的合法动作", []
             self.options, self.last_decision = options, position
             self.snapshot_active = self.estimated_reaction = False
+            self.set_action(candidates, phase, target)
+            self.discard_candidates = ()
+            self.fallback_key = None
+            if phase == "discard":
+                best = self.action_choice["type"]
+                if best == "dahai":
+                    self.discard_candidates = discard_scores(candidates)
+                elif best == "reach" and self.reach_legal is not None:
+                    self.reach_candidates = self.reach_legal(reading, discard_scores(candidates))
         return ("副露选择" if phase == "reaction" else "你的出牌回合"), self.options

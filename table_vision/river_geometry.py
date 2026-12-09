@@ -1,5 +1,7 @@
 """Read rivers in the calibrated four-player view, using top-face geometry."""
 
+from functools import lru_cache
+
 import numpy as np
 from PIL import Image
 
@@ -33,6 +35,7 @@ ROWS = {
 }
 
 
+@lru_cache(maxsize=32)
 def perspective_map(points, width, height, *, pad_left=0):
     source = ((pad_left, 0), (width + pad_left, 0), (width + pad_left, height), (pad_left, height))
     equations, rhs = [], []
@@ -62,13 +65,20 @@ def face_fraction(tile):
     return float(light.mean())
 
 
+def tinted_face_mask(pixels):
+    red, green, blue = pixels.transpose(2, 0, 1)
+    return ((blue > 166) & (green > 126) & (red > 65) & (blue - red > 21)
+            & (blue - red < 110) & (blue - green > 5) & (green - red > 10))
+
+
+def river_face_mask(pixels, *, minimum=115):
+    pale = (pixels.min(axis=2) > minimum) & (np.ptp(pixels, axis=2) < 32)
+    return pale | tinted_face_mask(pixels)
+
+
 def face_profile(row):
     pixels = np.asarray(row, dtype=np.int16)[7:TILE_HEIGHT - 7]
-    red, green, blue = pixels.transpose(2, 0, 1)
-    pale = (pixels.min(axis=2) > 115) & (np.ptp(pixels, axis=2) < 32)
-    tinted = ((blue > 166) & (green > 126) & (red > 65) & (blue - red > 21)
-              & (blue - red < 110) & (blue - green > 5) & (green - red > 10))
-    return (pale | tinted).mean(axis=0)
+    return river_face_mask(pixels).mean(axis=0)
 
 
 def tile_edge(profile, expected, radius, *, leading=False):

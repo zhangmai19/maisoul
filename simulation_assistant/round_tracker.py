@@ -1,10 +1,35 @@
 """Translate successive public Mahjong Soul screenshots to a consistent MJAI history."""
 
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass, replace
 
 SEATS = ("self", "right", "across", "left")
 WINDS = {"东": "E", "南": "S", "西": "W", "北": "N", "東": "E"}
+
+
+def post_call_turn(reading):
+    hand = reading.get("hand")
+    melds = reading.get("melds", {}).get("self", ())
+    meld = melds[-1] if melds else {}
+    tiles = meld.get("tiles", ())
+    return (bool(hand and melds) and not reading.get("drawn_slot") and not reading.get("drawn")
+            and reading.get("active_seat") in (None, "self")
+            and len(hand) == 14 - 3 * len(melds) and None not in hand
+            and meld.get("type") in {"chi", "pon"} and len(tiles) == 3 and None not in tiles
+            and meld.get("called") in tiles)
+
+
+def post_call_forbidden(meld):
+    called = meld["called"].removesuffix("r")
+    forbidden = {called}
+    if meld["type"] == "chi":
+        low, _, high = sorted(int(tile[0]) for tile in meld["tiles"])
+        rank = int(called[0])
+        if rank == low and high < 9:
+            forbidden.add(f"{high + 1}{called[1]}")
+        if rank == high and low > 1:
+            forbidden.add(f"{low - 1}{called[1]}")
+    return forbidden
 
 
 def confirmed_screen_riichi(reading):
@@ -463,24 +488,36 @@ def reuse_table_identity(row, key, position):
 
 
 def reuse_scores(row, position):
-    """Use the previous public totals when one OCR field disagrees with the visible pot."""
-    if row.get("riichi_sticks_ocr") != position.sticks:
-        return row
-    scores = row.get("scores", {})
-    if sum(scores.get(seat) != position.scores[actor] for actor, seat in enumerate(SEATS)) != 1:
-        return row
+    """Keep the last balanced point ledger through in-round display and OCR errors."""
     if sum(position.scores) + 1000 * position.sticks != 100000:
         return row
+    scores = tuple(row.get("scores", {}).get(seat) for seat in SEATS)
+    money = row.get("riichi_sticks")
+    debits = tuple(old - new if new is not None else None for old, new in zip(position.scores, scores))
+    already_paid = set(position.reaches) - set(position.pending)
+    if (all(change in (0, 1000) for change in debits) and money == position.sticks + debits.count(1000)
+            and not any(debits[actor] for actor in already_paid)):
+        return row
+
+    declared = confirmed_screen_riichi(row)
+    eligible = {actor for actor, seat in enumerate(SEATS)
+                if actor in position.pending or (seat in declared and actor not in position.reaches)}
+    paid = {actor for actor in eligible if debits[actor] == 1000}
+    visible_sticks = row.get("riichi_sticks_ocr", money)
+    if visible_sticks == position.sticks + len(eligible) and all(debits[actor] in (None, 0, 1000) for actor in eligible):
+        paid = eligible
+    recovered = tuple(score - (1000 if actor in paid else 0) for actor, score in enumerate(position.scores))
     checks = [check for check in row.get("checks", ()) if check != "score_and_riichi_stick_total_conflict"]
     status = row.get("status")
     if status == "inconclusive" and not checks and row.get("checks"):
         status = "visible"
-    return {**row, "scores": dict(zip(SEATS, position.scores)), "riichi_sticks": position.sticks,
+    return {**row, "scores": dict(zip(SEATS, recovered)), "riichi_sticks": position.sticks + len(paid),
             "status": status, "checks": checks}
 
 
 def reuse_known_tiles(row, position):
-    if set(row.get("checks", ())) != {"unread_tiles"}:
+    checks = set(row.get("checks", ()))
+    if not checks or not checks <= {"unread_tiles", "more_than_four_copies"}:
         return row
     groups = row.get("melds", {})
     if any(len(groups.get(seat, ())) != len(position.melds[actor]) for actor, seat in enumerate(SEATS)):
@@ -493,6 +530,27 @@ def reuse_known_tiles(row, position):
         rivers[seat] = [({**entry, "pai": prior[index][0]} if prefix_matches and index < len(prior) and entry["pai"] is None else entry)
                         for index, entry in enumerate(river)]
     hand = row.get("hand")
+    if "more_than_four_copies" in checks and hand and None not in hand:
+        tiles = (*hand, row.get("drawn"), *row.get("dora_indicators", ()),
+                 *(entry["pai"] for river in rivers.values() for entry in river),
+                 *(tile for melds in groups.values() for meld in melds for tile in meld["tiles"]))
+        extras = Counter(tile.removesuffix("r") for tile in tiles if tile)
+        corrections = []
+        for actor, seat in enumerate(SEATS):
+            prior, current = position.rivers[actor], rivers[seat]
+            if len(current) < len(prior):
+                continue
+            differences = [(index, known) for index, (entry, (known, _)) in enumerate(zip(current, prior))
+                           if entry["pai"] != known]
+            if len(differences) == 1:
+                index, known = differences[0]
+                wrong = current[index]["pai"]
+                stable_row = len(prior) >= 3 or (index < len(prior) - 1 and len(current) == len(prior))
+                if stable_row and wrong and extras[wrong.removesuffix("r")] > 4 and extras[known.removesuffix("r")] < 4:
+                    corrections.append((seat, index, known))
+        if len(corrections) == 1:
+            seat, index, known = corrections[0]
+            rivers[seat][index] = {**rivers[seat][index], "pai": known}
     dora = [tile if tile is not None or index >= len(position.dora) else position.dora[index]
             for index, tile in enumerate(row.get("dora_indicators", ()))]
     public = [*dora, *(entry["pai"] for river in rivers.values() for entry in river),
@@ -519,6 +577,8 @@ class RoundTracker:
         self.missed_reading = False
         self.history_inferred = False
         self.honba_provisional = False
+        self.reading = None
+        self.checkpoints = deque(maxlen=3)
 
     @property
     def inferred_history(self):
@@ -533,6 +593,7 @@ class RoundTracker:
 
     def observe(self, row):
         self.synchronized = False
+        self.reading = None
         row = reuse_table_identity(row, self.key, self.position)
         rivers = row.get("rivers", {})
         new_deal = (self.position and any(self.position.rivers) and len(rivers) == len(SEATS)
@@ -568,6 +629,12 @@ class RoundTracker:
                 opening = (opening[0], with_honba(opening[1], goal.key[1]))
             bases.append((self.position, history, opening, self.opening_inferred,
                           self.missed_reading, self.history_inferred))
+            if not correct_honba and not possible_prefix(self.position, goal):
+                # A corrected river tile or meld can invalidate the latest
+                # history without invalidating the preceding turns.
+                for checkpoint in reversed(self.checkpoints):
+                    if possible_prefix(checkpoint[0], goal):
+                        bases.append(checkpoint)
             if opening and opening[0] != self.position:
                 bases.append((*opening, opening, self.opening_inferred, True, self.opening_inferred))
         if len(goal.standing) in (13, 14) and not goal.melds[0] and not (len(goal.standing) == 14 and goal.drawn):
@@ -595,6 +662,11 @@ class RoundTracker:
         else:
             self.missed_reading = True
             return "正在按当前牌面恢复"
+        if not same_round or correct_honba or (self.position is not None and start != self.position):
+            self.checkpoints.clear()
+        elif self.position is not None and aligned[0] != self.position:
+            self.checkpoints.append((self.position, self.history, self.opening, self.opening_inferred,
+                                     True, self.history_inferred))
         self.key, self.opening = goal.key, opening
         self.honba_provisional = provisional
         self.opening_inferred = opening_inferred
@@ -603,6 +675,7 @@ class RoundTracker:
         self.history_inferred = inferred or used_default
         self.missed_reading = False
         self.synchronized = True
+        self.reading = {**row, "remaining_tiles": self.position.remaining}
         if self.position.phase == "reaction" and self.position.actor != 0 and row.get("reaction_prompt"):
             return None
         if self.position.phase == "discard" and self.position.actor == 0:

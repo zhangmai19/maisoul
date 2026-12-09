@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 import json
 from itertools import product
 from pathlib import Path
@@ -24,9 +25,10 @@ from closed_counts import infer_meld_counts, read_closed_counts
 from hand_recognizer import find_tiles, replay_identifier
 from meld_geometry import MELD_STRIPS, warp_meld_strip
 from meld_reader import MeldReader
-from river_geometry import ROWS, SIZE, TILE_WIDTH, TILE_HEIGHT, face_fraction, face_profile, tile_edge, upright_tile, warp_row
-from scoreboard import ocr_digits, read_scoreboard
-from tile_templates import classify, glyph, template_bank
+from river_geometry import (ROWS, SIZE, TILE_WIDTH, TILE_HEIGHT, face_fraction, face_profile, river_face_mask, tile_edge,
+                            tinted_face_mask, upright_tile, warp_row)
+from scoreboard import ocr_digits, read_scoreboard, repair_point_total
+from tile_templates import FIVES, balance_tile_light, classify, five_color, glyph, template_bank
 
 DORA_SLOTS = tuple((30 + index * 56, 49, 80 + index * 56, 125) for index in range(5))
 WIND_TEMPLATES = {"东": ("1.png", "7.png", "10.png"), "南": ("9.png",)}
@@ -128,49 +130,106 @@ def read_face(tile, templates, *, hand=False):
     best, distance, margin = classify(feature, templates)
     if best is None or distance > .085 or margin < .0003:
         return None
-    if best in {"5m", "5mr"}:
-        # Only the red five has a red numeral in the top half.
-        return "5mr" if feature[1, :24].mean() > .11 else "5m"
-    return best
+    return five_color(best, feature)
 
 
 def read_hand(image, templates):
     try:
-        crops, drawn = find_tiles(image)
+        crops, drawn, boxes = find_tiles(image, return_boxes=True)
     except ValueError:
         return {"hand": None, "drawn": None, "drawn_slot": None}
     tiles = [read_face(crop, templates, hand=True) for crop in crops]
     if not tiles:
         return {"hand": None, "drawn": None, "drawn_slot": None}
-    if drawn:
-        return {"hand": tiles[:-1], "drawn": tiles[-1], "drawn_slot": True}
-    return {"hand": tiles, "drawn": None, "drawn_slot": False}
+    return {"hand": tiles[:-1] if drawn else tiles, "drawn": tiles[-1] if drawn else None,
+            "drawn_slot": drawn, "hand_boxes": boxes, "hand_reference_size": SIZE}
 
 
-def read_sideways(row, profile, start, templates):
+def sideways_match(patch, direction, templates, *, face_crop=False):
+    tile = balance_tile_light(patch.transpose(direction))
+    feature = glyph(tile, horizontal_margin=.055, vertical_margin=.045) if face_crop else glyph(tile)
+    code, cost, margin = classify(feature, templates)
+    return five_color(code, feature), cost, margin
+
+
+def read_sideways(row, profile, start, templates, *, overlapped=False):
     expected_end = start + 74
     end = tile_edge(profile, expected_end, 12)
     candidate = row.crop((start + 1, 0, end - 1, TILE_HEIGHT))
-    if face_fraction(candidate.crop((6, 16, candidate.width - 6, 57))) < .40:
+    pixels = np.asarray(candidate, dtype=np.int16)
+    surface = river_face_mask(pixels, minimum=96)
+    face = surface[:, 7:-7]
+    if face[16:57].mean() < .40:
         return None
-    # The rotated tile is wider and exposes table above or below its top face.
-    foot = face_fraction(candidate.crop((7, 66, candidate.width - 7, 74)))
-    crown = face_fraction(candidate.crop((7, 1, candidate.width - 7, 9)))
+    # A sideways face has exposed table above or below it even when it is blue or dim.
+    foot, crown = face[66:74].mean(), face[1:9].mean()
     if min(foot, crown) > .18:
-        return None
+        if not overlapped or not 67 <= end - start <= 90:
+            return None
+        # The row above and the side of the horizontal tile can fill both edge bands.
+        # Require the wider face and a markedly stronger match in the rotated orientation.
+        span = river_face_mask(np.asarray(row.crop((start + 55, 18, end - 3, 61)), dtype=np.int16), minimum=96)
+        after = river_face_mask(np.asarray(row.crop((end + 3, 18, end + 12, 61)), dtype=np.int16), minimum=96)
+        seam = river_face_mask(np.asarray(row.crop((end - 1, 18, end + 2, 61)), dtype=np.int16), minimum=96)
+        if span.mean() < .49 or (after.mean() > .30 and seam.mean() > .38):
+            return None
+        _, upright_cost, _ = classify(glyph(upright_tile(row, start)), templates)
+        matches = []
+        for direction in (Image.Transpose.ROTATE_90, Image.Transpose.ROTATE_270):
+            for top in (5, 8, 12):
+                patch = row.crop((start + 1, top, end - 1, top + 57))
+                code, cost, margin = sideways_match(patch, direction, templates)
+                if code not in {None, "P"} and cost < .017 and margin > .008 and (upright_cost is None or upright_cost > cost + .015):
+                    matches.append((cost, code))
+        return (end, min(matches)[1]) if matches else None
+    coverage = face.mean(axis=1)
+    # Dense red pips can occupy most of the middle of a valid face.
+    borders = np.minimum(surface[:, 2:8].mean(axis=1), surface[:, -8:-2].mean(axis=1))
+    rows = np.flatnonzero((coverage >= .56) | ((borders >= .68) & (coverage >= .24)))
+    measured = None
+    if len(rows) >= 23 and 42 <= rows[-1] - rows[0] + 1 <= 65:
+        measured = int(rows[0]), int(rows[-1]) + 1
     best = None
+    bounds = [(*measured, True)] if measured else []
+    bounds.extend((top, top + height, False) for top in (0, 8, 12, 15) for height in (52, 57))
     for right in dict.fromkeys((end, expected_end)):
-        for top in (0, 8, 12, 15):
-            for height in (52, 57):
-                patch = row.crop((start + 1, top, right - 1, top + height))
-                for direction in (Image.Transpose.ROTATE_90, Image.Transpose.ROTATE_270):
-                    tile = patch.transpose(direction)
-                    code, cost, margin = classify(glyph(tile), templates)
-                    if code is not None and cost < .041 and margin > .002 and (best is None or cost < best[0]):
-                        best = (cost, code)
+        for top, bottom, anchored in bounds:
+            patch = row.crop((start + 1, top, right - 1, bottom))
+            for direction in (Image.Transpose.ROTATE_90, Image.Transpose.ROTATE_270):
+                code, cost, margin = sideways_match(patch, direction, templates)
+                # A trial crop with clipped ink can look blank. Require the observed face for white dragon.
+                if code is None or cost >= .041 or margin <= .002 or (code == "P" and not anchored):
+                    continue
+                score = cost if anchored else cost + .006
+                if best is None or score < best[0]:
+                    best = score, code
+    if measured is not None:
+        # Wide or vertically compressed tiles can miss the normal seam search. Use their actual face band.
+        top, bottom = measured
+        band = np.asarray(row.crop((0, top + 3, row.width, bottom - 3)), dtype=np.int16)
+        band_profile = river_face_mask(band, minimum=96).mean(axis=0)
+        revised_start = tile_edge(band_profile, start, 8, leading=True)
+        revised_end = tile_edge(band_profile, revised_start + 74, 17)
+        if 61 <= revised_end - revised_start <= 92:
+            patch = row.crop((revised_start, top, revised_end, bottom))
+            for direction in (Image.Transpose.ROTATE_90, Image.Transpose.ROTATE_270):
+                code, cost, margin = sideways_match(patch, direction, templates)
+                if code is not None and cost < .041 and margin > .003 and (best is None or cost + .003 < best[0]):
+                    best = cost + .003, code
+                    end = revised_end
+            if best is None or best[0] > .026:
+                # Wide faces can lose red strokes to the template crop's inset.
+                for left, right, direction in product((revised_start, revised_start + 1),
+                                                      (revised_end, revised_end + 2),
+                                                      (Image.Transpose.ROTATE_90, Image.Transpose.ROTATE_270)):
+                    patch = row.crop((left, top, right, bottom))
+                    code, cost, margin = sideways_match(patch, direction, templates, face_crop=True)
+                    if code in FIVES and cost < .048 and margin > .004 and (best is None or cost + .006 < best[0]):
+                        best = cost + .006, code
+                        end = revised_end
     if best is not None:
         return end, best[1]
-    if end != expected_end and max(foot, crown) > .55:
+    if measured is not None or (end != expected_end and max(foot, crown) > .55):
         return end, None
     return None
 
@@ -186,7 +245,7 @@ def read_river_tile(strip, start, templates, *, width=TILE_WIDTH, nominal=None):
             best, distance, margin, primary = alternate, cost, separation, reference
             start, width = nominal, TILE_WIDTH
     if best is None:
-        return None
+        return None, None
     glyph_used = primary
     if best != "P" and (distance > .026 or margin < .001):
         # Small perspective errors can make a tile edge part of the glyph.
@@ -203,45 +262,101 @@ def read_river_tile(strip, start, templates, *, width=TILE_WIDTH, nominal=None):
                 if cost < .005:
                     break
     if distance > .085 or margin < .0003:
-        return None
-    if best in {"5m", "5mr"}:
-        return "5mr" if glyph_used[1, :24].mean() > .11 else "5m"
-    return best
+        return None, None
+    return five_color(best, glyph_used), distance
 
 
 def has_highlighted_river_face(tile):
     # Choosing a tile tints matching discards blue without changing their shapes.
-    red, green, blue = np.asarray(tile, dtype=np.int16).transpose(2, 0, 1)
-    shaded_face = ((blue > 166) & (green > 126) & (red > 65)
-                   & (blue - red > 21) & (blue - red < 110)
-                   & (blue - green > 5) & (green - red > 10))
-    return float(shaded_face.mean()) >= .50
+    return float(tinted_face_mask(np.asarray(tile, dtype=np.int16)).mean()) >= .50
 
 
-def read_river_row(strip, templates, limit, *, lead, rotated):
+def read_shifted_row_end(strip, templates, start, nominal):
+    """Recover the last upright face using its own center band after a sideways tile."""
+    pixels = np.asarray(strip, dtype=np.int16)
+    face = river_face_mask(pixels, minimum=96)
+    profile = face[16:60].mean(axis=0)
+    starts = {max(3, anchor + delta) for anchor in (start, nominal) for delta in (-9, -5, 0, 5, 9)}
+    starts.update(tile_edge(profile, anchor, 13, leading=True) for anchor in (start, nominal))
+    best = None
+    occupied = False
+    for left in sorted(starts):
+        end = tile_edge(profile, left + TILE_WIDTH, 10)
+        if end + 3 > strip.width or not 46 <= end - left <= 66:
+            continue
+        surface = face[:, left:end]
+        rows = np.flatnonzero(surface.mean(axis=1) >= .42)
+        if surface[13:63].mean() < .50 or len(rows) < 50:
+            continue
+        occupied = True
+        top, bottom = int(rows[0]), int(rows[-1]) + 1
+        bounds = [(0, TILE_HEIGHT)]
+        if top > 3 or bottom < TILE_HEIGHT - 3:
+            bounds.append((top, bottom))
+        for top, bottom in bounds:
+            tile = strip.crop((left, top, end, bottom))
+            feature = glyph(balance_tile_light(tile, stride=3))
+            code, cost, margin = classify(feature, templates)
+            if code is None or cost >= .035 or margin < .0015:
+                continue
+            # A mostly clipped picture can otherwise be classified as a white dragon.
+            if code == "P" and surface[top:bottom].mean() < .72:
+                continue
+            score = cost + .0004 * (abs(left - start) + abs(end - left - TILE_WIDTH))
+            if best is None or score < best[0]:
+                best = score, five_color(code, feature)
+    return occupied, best
+
+
+def read_river_row(strip, templates, limit, *, lead, rotated, overlapped=False):
     entries = []
     profile = face_profile(strip)
     cursor = tile_edge(profile, lead, 9, leading=True)
     nominal = lead
-    for _ in range(limit):
-        side = read_sideways(strip, profile, cursor, templates) if not rotated else None
+    shifted_this_row = False
+    for index in range(limit):
+        side = read_sideways(strip, profile, cursor, templates, overlapped=overlapped) if not rotated else None
         if side is not None:
             cursor, label = side
             nominal = cursor
             entries.append({"pai": label, "riichi": True})
             rotated = True
+            shifted_this_row = True
         else:
+            if shifted_this_row:
+                cursor = tile_edge(profile, cursor, 9, leading=True)
             end = tile_edge(profile, cursor + TILE_WIDTH, 8)
             tile = strip.crop((cursor, 0, end, TILE_HEIGHT))
-            if face_fraction(tile) < .39 and not has_highlighted_river_face(tile):
+            occupied = face_fraction(tile) >= .39 or has_highlighted_river_face(tile)
+            label, cost = read_river_tile(strip, cursor, templates, width=end - cursor,
+                                         nominal=nominal) if occupied else (None, None)
+            if shifted_this_row and index == limit - 1 and (cost is None or cost > .010):
+                visible, candidate = read_shifted_row_end(strip, templates, cursor, nominal)
+                occupied = occupied or visible
+                if candidate and (cost is None or candidate[0] + .006 < cost):
+                    label = candidate[1]
+            if not occupied:
                 break
-            entries.append({"pai": read_river_tile(strip, cursor, templates, width=end - cursor, nominal=nominal), "riichi": False})
+            entries.append({"pai": label, "riichi": False})
             cursor = end
             nominal += TILE_WIDTH
     return entries, rotated
 
 
-def read_rivers(image, templates):
+def read_rivers(image, templates, cache=None):
+    def read_row(seat, index, strip, limit, rotated):
+        if cache is None:
+            return read_river_row(strip, templates, limit, lead=12, rotated=rotated, overlapped=index > 0)
+        key = (seat, index, limit, rotated)
+        pixels = strip.tobytes()
+        cached = cache.get(key)
+        if not cached or cached[0] != pixels:
+            row = read_river_row(strip, templates, limit, lead=12, rotated=rotated, overlapped=index > 0)
+            cache[key] = (pixels, row)
+        else:
+            row = cached[1]
+        return [tile.copy() for tile in row[0]], row[1]
+
     rivers = {}
     for seat, rows in ROWS.items():
         river = []
@@ -252,14 +367,14 @@ def read_rivers(image, templates):
             lead = 12
             strip = next_strip if next_strip is not None else warp_row(image, points, limit + 1, pad_left=lead)
             next_strip = None
-            entries, rotated = read_river_row(strip, templates, limit, lead=lead, rotated=rotated)
+            entries, rotated = read_row(seat, row_index, strip, limit, rotated)
             river.extend(entries)
             if len(entries) < limit:
                 if row_index == 2 or len(entries) != limit - 1:
                     break
                 next_limit = 6 if row_index == 0 else 10
                 next_strip = warp_row(image, rows[row_index + 1], next_limit + 1, pad_left=lead)
-                following, _ = read_river_row(next_strip, templates, 1, lead=lead, rotated=rotated)
+                following, _ = read_row(seat, row_index + 1, next_strip, 1, rotated)
                 if not following or following[0]["pai"] is None:
                     break
                 # A subsequent row can only start after all six positions here were used.
@@ -395,6 +510,11 @@ def table_fields(image, number_bank, wind_bank, tesseract, pool, counters=COUNTE
     if fields["kyoku"] is None:
         missing["kyoku"] = pool.submit(read_counter, image, counters["kyoku"][0], tesseract, color="cyan")
     fields.update({key: task.result() for key, task in missing.items()})
+    raw_scores = fields["scores"]
+    fields["scores"] = repair_point_total(image, raw_scores, fields["riichi_sticks"], tesseract, pool)
+    if fields["scores"] != raw_scores:
+        fields["score_repairs"] = {seat: [raw_scores[seat], score] for seat, score in fields["scores"].items()
+                                  if score != raw_scores[seat]}
     if fields["kyoku"] not in (1, 2, 3, 4):
         fields["kyoku"] = None
     wind = match_symbol(normalized_symbol(image.crop(WIND_REGION), "cyan"), wind_bank, .18)
@@ -458,6 +578,8 @@ class TableReader:
         self.meld_reader = MeldReader(templates)
         self.pool = ThreadPoolExecutor(max_workers=5)
         self.previous_round = None
+        self.hand_cache = None
+        self.river_cache = {}
 
     def __enter__(self):
         return self
@@ -469,6 +591,8 @@ class TableReader:
     def reset(self):
         self.meld_reader.reset()
         self.previous_round = None
+        self.hand_cache = None
+        self.river_cache.clear()
 
     def read(self, image, name=None):
         table = table_fields(image, self.numbers, self.winds, self.tesseract, self.pool, self.counters)
@@ -487,8 +611,11 @@ class TableReader:
             if unpaid >= 0 and unpaid % 1000 == 0:
                 table["riichi_sticks"] = unpaid // 1000
         result = {"image": name, "status": "visible", **table}
-        result.update(read_hand(image, self.templates))
-        result["rivers"] = read_rivers(image, self.templates)
+        hand_pixels = image.crop((190, 940, 1890, 1069)).tobytes()
+        if not self.hand_cache or self.hand_cache[0] != hand_pixels:
+            self.hand_cache = hand_pixels, read_hand(image, self.templates)
+        result.update(deepcopy(self.hand_cache[1]))
+        result["rivers"] = read_rivers(image, self.templates, self.river_cache)
         result["dora_indicators"] = read_dora(image, self.templates)
         round_key = (table["round"], table["honba"], table["dealer"])
         if None not in round_key and round_key != self.previous_round:

@@ -4,9 +4,10 @@ import json
 import os
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 from advice import AdviceSession, format_options
-from round_tracker import SEATS
+from round_tracker import SEATS, reconcile
 from snapshot_advice import snapshot_discards, snapshot_reactions
 
 ROOT = Path(os.getenv("MAISOUL_DATA", Path(__file__).resolve().parent.parent / "data"))
@@ -41,6 +42,27 @@ def rivers(*rows):
 
 
 class AdviceTests(unittest.TestCase):
+    def test_corrected_river_reuses_recent_position_and_restores_model_advice(self):
+        hand = "1m 2m 3m 4m 6m 7p 8p 1s 2s 4s F F C".split()
+        opening = gap_opening(hand)
+        session = AdviceSession(choices, {})
+        session.update(opening)
+        session.update({**opening, "remaining_tiles": 69, "drawn": "9m", "active_seat": "self"})
+        session.update({**opening, "remaining_tiles": 69, "rivers": rivers("9m", "", "", "")})
+        session.update({**opening, "remaining_tiles": 68, "rivers": rivers("9m", "6p", "", "")})
+        before_error = session.tracker.position
+        session.update({**opening, "remaining_tiles": 67, "rivers": rivers("9m", "6p", "7s", "")})
+        with patch("round_tracker.reconcile", wraps=reconcile) as search:
+            session.update({**opening, "remaining_tiles": 67, "rivers": rivers("9m", "6p", "8s", "")})
+        self.assertTrue(session.tracker.synchronized)
+        self.assertEqual(session.tracker.position.rivers[2], (("8s", False),))
+        self.assertEqual(search.call_args.args[0], before_error)
+        self.assertNotEqual(before_error, session.tracker.opening[0])
+        status, options = session.update({**opening, "remaining_tiles": 65, "active_seat": "self", "drawn": "9m",
+                                          "rivers": rivers("9m", "6p", "8s", "7s")})
+        self.assertEqual(status, "你的出牌回合")
+        self.assertIn("prob", options[0])
+
     def test_unchanged_table_can_reuse_the_round_and_dealer_during_ocr_gaps(self):
         hand = "1m 2m 3m 4m 6m 7p 8p 1s 2s 4s F F C".split()
         opening = {**gap_opening(hand), "dealer": "left"}
@@ -67,6 +89,21 @@ class AdviceTests(unittest.TestCase):
         self.assertIn("prob", options[0])
         self.assertFalse(session.tracker.inferred_history)
         self.assertEqual(session.tracker.position.scores, (25000,) * 4)
+
+    def test_several_score_and_pot_errors_keep_the_verified_ledger(self):
+        hand = "1m 2m 3m 4m 6m 7p 8p 1s 2s 4s F F C".split()
+        opening = gap_opening(hand)
+        session = AdviceSession(choices, {})
+        session.update(opening)
+        current = {**opening, "status": "inconclusive", "checks": ["score_and_riichi_stick_total_conflict"],
+                   "scores": {**opening["scores"], "left": 25900, "across": 2700},
+                   "riichi_sticks": 6, "riichi_sticks_ocr": 6, "drawn": "9m",
+                   "remaining_tiles": 69, "active_seat": "self"}
+        status, options = session.update(current)
+        self.assertEqual(status, "你的出牌回合")
+        self.assertIn("prob", options[0])
+        self.assertEqual(session.tracker.position.scores, (25000,) * 4)
+        self.assertEqual(session.tracker.position.sticks, 0)
 
     def test_missing_honba_is_corrected_without_losing_the_opening(self):
         hand = "1m 2m 3m 4m 6m 7p 8p 1s 2s 4s F F C".split()

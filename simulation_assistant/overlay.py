@@ -13,10 +13,12 @@ import time
 import tkinter as tk
 
 from advice import AdviceSession
+from auto_discard import AutoDiscard, make_observation
 from capture_protocol import HEADER
 from confirmation import Confirmations
 from round_tracker import SEATS
-from snapshot_advice import snapshot_discards, snapshot_reactions
+from snapshot_advice import legal_reach_discards, snapshot_discards, snapshot_reactions
+from windows_mouse import WindowsMouse
 from windows_overlay import configure_overlay
 
 DARK = "#15202c"
@@ -24,6 +26,8 @@ MUTED = "#b3c2cc"
 WHITE = "#f4f7fa"
 GOLD = "#ffca70"
 SEAT_NAMES = {"right": "下家", "across": "对家", "left": "上家"}
+SNAPSHOT_FIELDS = ("status", "hand", "drawn", "drawn_slot", "active_seat", "reaction_prompt", "reaction_discard",
+                   "melds", "rivers", "dora_indicators", "riichi", "remaining_tiles", "scores")
 
 
 def events_for_decision(history):
@@ -50,6 +54,7 @@ class Simulation:
         self.frames = frames
         self.log_path = log_path
         self.stop = threading.Event()
+        self.auto = AutoDiscard(self.stop)
         self.capture_done = threading.Event()
         self.latest = queue.Queue(maxsize=1)
         self.messages = queue.SimpleQueue()
@@ -134,6 +139,7 @@ class Simulation:
             self.close()
 
     def close(self):
+        self.auto.enabled.clear()
         self.stop.set()
         for child in tuple(self.children):
             if child.poll() is None:
@@ -183,31 +189,52 @@ class Simulation:
         self.publish({"status": "等待牌局画面", "options": []})
         capture_worker = threading.Thread(target=self.capture, args=(command,), daemon=True)
         capture_worker.start()
+        if not self.frames:
+            threading.Thread(target=self.auto.run, args=(WindowsMouse,), daemon=True).start()
+
+        last_model = None
+        last_snapshot = None
+        model_ms = advice_ms = 0
 
         def evaluate(history):
-            state = V4PlayerState(0, quick_eval=False)
+            nonlocal last_model, model_ms
+            events = events_for_decision(history)
+            if last_model is not None and events == last_model[0]:
+                return last_model[1]
+            started = time.perf_counter()
             try:
-                events = events_for_decision(history)
+                state = V4PlayerState(0, quick_eval=False)
                 state.update_events([json.dumps(event) for event in events], encode_last=True)
                 if state.cached_mask is None or not state.cached_mask.any():
                     return []
                 last = events[-1]
                 if last["type"] == "dahai" and last["actor"] != 0 and not state.cached_mask[38:44].any():
                     return []
-                return model.evaluate_state(state, 0)["candidates"]
+                candidates = model.evaluate_state(state, 0)["candidates"]
+                last_model = events, candidates
+                return candidates
             except (ValueError, RuntimeError) as error:
                 if self.log_path:
                     with self.log_path.open("a", encoding="utf-8") as output:
                         output.write(json.dumps({"status": "等待可评估的出牌动作", "detail": str(error)},
                                                 ensure_ascii=False) + "\n")
                 return []
+            finally:
+                model_ms += round((time.perf_counter() - started) * 1000)
 
         def evaluate_snapshot(reading):
-            if reading.get("reaction_prompt"):
-                return snapshot_reactions(reading, TILE_CN)
-            return snapshot_discards(reading, TILE_CN, count_visible_tiles, compute_discard_ukeire)
+            nonlocal last_snapshot
+            signature = tuple(reading.get(field) for field in SNAPSHOT_FIELDS)
+            if last_snapshot is None or signature != last_snapshot[0]:
+                if reading.get("reaction_prompt"):
+                    options = snapshot_reactions(reading, TILE_CN)
+                else:
+                    options = snapshot_discards(reading, TILE_CN, count_visible_tiles, compute_discard_ukeire)
+                last_snapshot = signature, options
+            return [option.copy() for option in last_snapshot[1]]
 
-        advice = AdviceSession(evaluate, TILE_CN, evaluate_snapshot, estimate_reactions=True)
+        advice = AdviceSession(evaluate, TILE_CN, evaluate_snapshot, estimate_reactions=True,
+                               reach_legal=lambda reading, scores: legal_reach_discards(reading, scores, compute_discard_ukeire))
         confirmations = Confirmations(TILE_CN)
         reading = {"status": "waiting", "message": "等待牌局画面"}
         status, options = "等待牌局画面", []
@@ -215,18 +242,41 @@ class Simulation:
 
         def present():
             captured = reading.get("captured_ns")
-            self.publish({"status": status, "options": options,
+            settlement = reading.get("status") == "settlement"
+            prompt = None if settlement else confirmations.prompt
+            if not self.frames:
+                hand = reading.get("hand") or ()
+                hand_missing = not hand or None in hand or (reading.get("drawn_slot") and reading.get("drawn") is None)
+                pending = confirmations.pending if prompt else None
+                hand_question = bool(hand_missing and pending and pending["target"][0] in {"hand", "drawn"})
+                self.auto.update(make_observation(reading, advice, pending_confirmation=hand_question,
+                                                  now=time.monotonic(), captured_now=time.time_ns()))
+            displayed_status = "局间结算" if settlement else status
+            if status == "副露选择" and not settlement and not reading.get("reaction_prompt"):
+                displayed_status = "推测副露 · 等待实际按钮"
+            self.publish({"status": displayed_status, "options": [] if settlement else options,
                           "inferred_history": advice.tracker.inferred_history,
                           "snapshot_advice": advice.snapshot_active,
                           "estimated_reaction": advice.estimated_reaction,
                           "captured_ns": captured,
                           "latency_ms": round((time.time_ns() - captured)/1e6) if captured else None,
+                          "vision_ms": reading.get("vision_ms"), "advice_ms": advice_ms, "model_ms": model_ms,
                           "round": reading.get("round"), "remaining_tiles": reading.get("remaining_tiles"),
                           "honba": reading.get("honba"), "dealer": reading.get("dealer"),
                           "riichi": advice.opponent_riichi, "checks": reading.get("checks"),
                           "reaction_prompt": bool(reading.get("reaction_prompt")),
                           "riichi_stick_seats": reading.get("riichi_stick_seats", []),
-                          "confirmation": confirmations.prompt, "confirmation_error": confirmation_error})
+                          "action_buttons": list(reading.get("action_buttons", {})),
+                          "reaction_source": advice.action_target if reading.get("reaction_prompt") else None,
+                          "active_seat": reading.get("active_seat"), "drawn_slot": reading.get("drawn_slot"),
+                          "meld_counts": reading.get("meld_counts"), "melds": reading.get("melds"),
+                          "auto_enabled": self.auto.enabled.is_set(),
+                          "auto_action": self.auto.notice if self.auto.enabled.is_set() else None,
+                          "auto_blocked": self.auto.observation.blocked if self.auto.enabled.is_set() else None,
+                          "last_input": self.auto.last_input if self.auto.enabled.is_set() else None,
+                          "scores": reading.get("scores"), "score_repairs": reading.get("score_repairs"),
+                          "sticks_ocr": reading.get("riichi_sticks_ocr"),
+                          "confirmation": prompt, "confirmation_error": confirmation_error})
 
         def receive_answers():
             nonlocal status, options, confirmation_error
@@ -249,7 +299,8 @@ class Simulation:
                 try:
                     captured, packet = self.latest.get(timeout=.25)
                 except queue.Empty:
-                    receive_answers()
+                    if reading.get("status") != "settlement":
+                        receive_answers()
                     if self.capture_done.is_set():
                         break
                     continue
@@ -267,13 +318,23 @@ class Simulation:
                         self.retire(vision)
                         vision = None
                         advice.tracker.missed_reading = True
-                old_prompt = confirmations.prompt
-                confirmations.bind(reading)
-                status, options = advice.update(confirmations.apply(reading))
-                confirmations.observe(reading, advice.tracker, advice.riichi_seats)
-                if old_prompt != confirmations.prompt:
-                    confirmation_error = None
-                receive_answers()
+                if not self.frames and ("hora" in reading.get("action_buttons", {}) or reading.get("auto_win_switch")):
+                    now = time.monotonic()
+                    early = make_observation(reading, None, pending_confirmation=False,
+                                             now=now, captured_now=time.time_ns())
+                    if early.win_prompt or self.auto.win_switch_request(early, now):
+                        self.auto.update(early)
+                model_ms = advice_ms = 0
+                if reading.get("status") != "settlement":
+                    started = time.perf_counter()
+                    old_prompt = confirmations.prompt
+                    confirmations.bind(reading)
+                    status, options = advice.update(confirmations.apply(reading))
+                    confirmations.observe(reading, advice.tracker, advice.riichi_seats)
+                    if old_prompt != confirmations.prompt:
+                        confirmation_error = None
+                    receive_answers()
+                    advice_ms = round((time.perf_counter() - started) * 1000)
                 present()
         finally:
             if vision is not None:
@@ -300,12 +361,25 @@ class Overlay:
         root.resizable(False, False)
         root.configure(bg=DARK)
         root.protocol("WM_DELETE_WINDOW", self.close)
-        root.bind("<Escape>", lambda _event: self.close())
+        root.bind("<Escape>", lambda _event: self.set_auto_mode(False))
 
         self.margin = tk.Frame(root, bg=DARK, padx=16, pady=10)
         self.margin.pack(fill=tk.BOTH, expand=True)
-        tk.Label(self.margin, text="模型选择偏好", fg=WHITE, bg=DARK,
-                 font=("Microsoft YaHei UI", 12, "bold"), anchor="w").pack(fill=tk.X)
+        title = tk.Frame(self.margin, bg=DARK)
+        title.pack(fill=tk.X)
+        tk.Label(title, text="模型选择偏好", fg=WHITE, bg=DARK,
+                 font=("Microsoft YaHei UI", 12, "bold"), anchor="w").pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.play_mode = tk.BooleanVar(root, value=False)
+        modes = tk.Frame(title, bg=DARK)
+        modes.pack(side=tk.RIGHT)
+        for text, enabled in (("手动打", False), ("自动打", True)):
+            button = tk.Radiobutton(modes, text=text, variable=self.play_mode, value=enabled, indicatoron=False,
+                                    command=lambda: self.set_auto_mode(self.play_mode.get()), padx=6)
+            button.pack(side=tk.LEFT)
+            if enabled and simulation.frames:
+                button.configure(state=tk.DISABLED)
+        self.auto_status = tk.Label(self.margin, fg=GOLD, bg=DARK, justify=tk.LEFT,
+                                    wraplength=self.text_width, anchor="w", font=("Microsoft YaHei UI", 9))
         self.status = tk.Label(self.margin, text="正在加载本地模型", fg=MUTED, bg=DARK,
                                justify=tk.LEFT, wraplength=self.text_width,
                                font=("Microsoft YaHei UI", 9), anchor="w")
@@ -348,7 +422,34 @@ class Overlay:
         self.worker.start()
         self.tick_job = root.after(60, self.tick)
 
+    def set_auto_mode(self, enabled):
+        simulation = self.simulation
+        if enabled and not simulation.frames and not simulation.stop.is_set():
+            simulation.auto.enabled.set()
+        else:
+            simulation.auto.enabled.clear()
+        if self.refresh_auto():
+            self.fit()
+
+    def refresh_auto(self):
+        auto = self.simulation.auto
+        enabled = auto.enabled.is_set()
+        if self.play_mode.get() != enabled:
+            self.play_mode.set(enabled)
+        notice = (auto.notice or "等待自己出牌 · Esc 切回手动") if enabled else ""
+        state = (enabled, notice)
+        if state == getattr(self, "auto_display", None):
+            return False
+        self.auto_display = state
+        if enabled:
+            self.auto_status.configure(text=notice)
+            self.auto_status.pack(fill=tk.X, before=self.option_list)
+        else:
+            self.auto_status.pack_forget()
+        return True
+
     def render(self, info):
+        self.refresh_auto()
         options = info["options"]
         self.status.configure(text=info["status"])
         if info.get("estimated_reaction"):
@@ -381,6 +482,9 @@ class Overlay:
             value.configure(text=(option.get("detail") or f"{option['prob']:.1f}%") if option else "")
             label.configure(wraplength=self.text_width - self.text_width // 2 - 10 if option and option.get("detail")
                             else self.text_width - round(self.root.winfo_fpixels(".82i")))
+        self.fit()
+
+    def fit(self):
         self.root.update_idletasks()
         height = max(150, self.margin.winfo_reqheight())
         if height != self.display_height:
@@ -459,6 +563,8 @@ class Overlay:
                 break
         if newest:
             self.render(newest)
+        elif self.refresh_auto():
+            self.fit()
         if self.exit_with_source and self.simulation.stop.is_set():
             self.close()
             return

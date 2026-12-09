@@ -2,7 +2,7 @@
 
 from collections import Counter
 
-from round_tracker import SEATS
+from round_tracker import SEATS, post_call_forbidden, post_call_turn
 
 
 def screen_hand(reading):
@@ -16,6 +16,16 @@ def screen_hand(reading):
     return hand
 
 
+def legal_reach_discards(reading, scores, discard_stats):
+    hand = screen_hand(reading)
+    if not hand:
+        return ()
+    # Only the post-discard shanten is needed. Keep the model's ordering of the valid tiles.
+    return tuple(choice for choice in scores
+                 if choice.tile in hand and discard_stats(
+                     {"human_hand": hand}, choice.tile, visible=[4] * 34)["shanten"] == 0)
+
+
 def snapshot_discards(reading, tile_names, count_visible, discard_stats):
     if reading.get("status") not in {"visible", "inconclusive"} or reading.get("reaction_prompt"):
         return []
@@ -23,7 +33,7 @@ def snapshot_discards(reading, tile_names, count_visible, discard_stats):
     if not hand or len(hand) % 3 != 2 or any(tile not in tile_names for tile in hand):
         return []
     drawn = reading.get("drawn")
-    if not drawn and reading.get("active_seat") != "self":
+    if not drawn and reading.get("active_seat") != "self" and not post_call_turn(reading):
         return []
 
     rivers = reading.get("rivers", {})
@@ -38,13 +48,7 @@ def snapshot_discards(reading, tile_names, count_visible, discard_stats):
         called = last.get("called")
         if not called or last["type"] not in {"chi", "pon"} or None in last["tiles"]:
             return []
-        forbidden = {called.removesuffix("r")}
-        if last["type"] == "chi":
-            values = sorted(int(tile[0]) for tile in last["tiles"])
-            if int(called[0]) == values[0] and values[-1] < 9:
-                forbidden.add(f"{values[-1] + 1}{called[1]}")
-            elif int(called[0]) == values[-1] and values[0] > 1:
-                forbidden.add(f"{values[0] - 1}{called[1]}")
+        forbidden = post_call_forbidden(last)
         legal = {tile for tile in legal if tile.removesuffix("r") not in forbidden}
     if not legal:
         return []
@@ -59,7 +63,7 @@ def snapshot_discards(reading, tile_names, count_visible, discard_stats):
     visible = count_visible(board)
     rankings = [(tile, discard_stats(board, tile, visible=visible)) for tile in legal]
     rankings.sort(key=lambda item: (item[1]["shanten"], -item[1]["ukeire"], item[0].endswith("r"), item[0]))
-    options = [{"label": "切 " + tile_names[tile], "detail": f"{stats['shanten']} 向听 · {stats['ukeire']} 张"}
+    options = [{"label": "切 " + tile_names[tile], "_tile": tile, "detail": f"{stats['shanten']} 向听 · {stats['ukeire']} 张"}
                for tile, stats in rankings[:3]]
     remaining = reading.get("remaining_tiles")
     if reached or not drawn or remaining is None:

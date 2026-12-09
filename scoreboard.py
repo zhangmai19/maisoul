@@ -2,6 +2,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 import io
 import json
 from pathlib import Path
@@ -42,10 +43,15 @@ def prepare_digits(frame, region, rotation, *, wall=False):
 def ocr_digits(digits, tesseract, *, signed=False, mode="7", alphabet=None):
     if digits is None:
         return None
-    buffer = io.BytesIO()
-    digits.save(buffer, format="PNG")
     if alphabet is None:
         alphabet = "0123456789-" if signed else "0123456789"
+    return recognize_mask(digits.mode, digits.size, digits.tobytes(), tesseract, mode, alphabet)
+
+
+@lru_cache(maxsize=128)
+def recognize_mask(image_mode, size, pixels, tesseract, mode, alphabet):
+    buffer = io.BytesIO()
+    Image.frombytes(image_mode, size, pixels).save(buffer, format="PNG")
     run = subprocess.run(
         [tesseract, "stdin", "stdout", "--psm", mode, "-c", f"tessedit_char_whitelist={alphabet}"],
         input=buffer.getvalue(), check=True, capture_output=True, timeout=10,
@@ -53,8 +59,8 @@ def ocr_digits(digits, tesseract, *, signed=False, mode="7", alphabet=None):
     return run.stdout.decode("ascii").strip()
 
 
-def recognize_digits(digits, tesseract, *, wall=False):
-    label = ocr_digits(digits, tesseract, signed=not wall)
+def recognize_digits(digits, tesseract, *, wall=False, mode="7"):
+    label = ocr_digits(digits, tesseract, signed=not wall, mode=mode)
     if label is None:
         return None
     magnitude = label.removeprefix("-")
@@ -66,11 +72,45 @@ def recognize_digits(digits, tesseract, *, wall=False):
     return value if value % 100 == 0 and len(magnitude) <= 6 else None
 
 
+def one_digit_error(observed, expected):
+    if (observed < 0) != (expected < 0):
+        return False
+    shorter, longer = sorted((str(abs(observed)), str(abs(expected))), key=len)
+    if len(shorter) == len(longer):
+        return sum(a != b for a, b in zip(shorter, longer)) == 1
+    return len(longer) == len(shorter) + 1 and any(
+        shorter == longer[:index] + longer[index + 1:] for index in range(len(longer))
+    )
+
+
+def repair_point_total(image, scores, sticks, tesseract, pool):
+    """Correct a single OCR digit only when the displayed ledger identifies it."""
+    if sticks is None or any(value is None for value in scores.values()):
+        return scores
+    observed_sum = sum(scores.values())
+    implied_pot = 100000 - observed_sum
+    if implied_pot >= 0 and implied_pot % 1000 == 0:
+        return scores
+    difference = implied_pot - 1000 * sticks
+    candidates = {seat: value + difference for seat, value in scores.items()
+                  if abs(value + difference) <= 100000 and one_digit_error(value, value + difference)}
+    if len(candidates) > 1:
+        # Re-read ambiguous rows independently. Two different plausible
+        # corrections must not turn into a fabricated score ledger.
+        jobs = {seat: pool.submit(recognize_digits, prepare_digits(image, *SCORE_REGIONS[seat]),
+                                  tesseract, mode="8") for seat in candidates}
+        candidates = {seat: value for seat, value in candidates.items() if jobs[seat].result() == value}
+    if len(candidates) == 1:
+        return {**scores, **candidates}
+    return scores
+
+
 def read_scoreboard(image, tesseract, pool):
-    frame = image.convert("RGB")
+    frame = image if image.mode == "RGB" else image.convert("RGB")
     if abs(frame.width / frame.height - REFERENCE_SIZE[0] / REFERENCE_SIZE[1]) > 0.015:
         raise ValueError("Use a full game screenshot in the calibrated 16:9 layout.")
-    frame = frame.resize(REFERENCE_SIZE, Image.Resampling.BILINEAR)
+    if frame.size != REFERENCE_SIZE:
+        frame = frame.resize(REFERENCE_SIZE, Image.Resampling.BILINEAR)
     futures = {
         seat: pool.submit(recognize_digits, prepare_digits(frame, region, rotation), tesseract)
         for seat, (region, rotation) in SCORE_REGIONS.items()

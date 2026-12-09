@@ -61,7 +61,7 @@ class Confirmations:
         if scope != self.scope or new_deal:
             self.reset(scope)
         self.frame = reading
-        state = {key: value for key, value in reading.items() if key != "captured_ns"}
+        state = {key: value for key, value in reading.items() if key not in {"captured_ns", "vision_ms"}}
         if not self.history or self.history[-1] != state:
             self.history.append(state)
 

@@ -9,8 +9,8 @@ import multiprocessing
 import numpy as np
 from PIL import Image
 
-from river_geometry import face_fraction
-from tile_templates import classify, glyph
+from river_geometry import river_face_mask, tinted_face_mask
+from tile_templates import balance_tile_light, classify, five_color, glyph
 from meld_geometry import MELD_STRIPS, STACK_MARGIN, warp_meld_strip
 
 SEATS = ("self", "right", "across", "left")
@@ -74,6 +74,8 @@ def same_tile_regions(strip, cached):
 def meld_kind(tiles):
     sideways = [index for index, tile in enumerate(tiles) if tile.sideways]
     faces = [tile.code for tile in tiles]
+    if sum(face.endswith("r") for face in faces) > 1:
+        return None
     if len(faces) == 4 and faces[0] == faces[-1] == "back" and not sideways:
         if faces[1] != "back" and faces[1].removesuffix("r") == faces[2].removesuffix("r"):
             return "ankan"
@@ -82,22 +84,25 @@ def meld_kind(tiles):
     bases = [face.removesuffix("r") for face in faces]
     if len(set(bases)) == 1:
         return "pon" if len(bases) == 3 else "daiminkan"
-    if len(bases) == 3 and sideways == [0] and all(len(face) == 2 and face[1] == bases[0][-1] for face in bases):
+    if len(bases) == 3 and sideways == [0] and all(len(base) == 2 and base[1] == bases[0][-1] for base in bases):
         first, middle, last = sorted(int(face[0]) for face in bases)
         if last - middle == middle - first == 1:
             return "chi"
     return None
 
 
-def stacked_face(strip, tile, templates):
+def stacked_face(strip, tile, templates, *, red_visible=False):
     for offset in (-15, -10, -5, 0, 5):
         bottom = tile.bottom - tile.height + offset
         raw = strip.crop((tile.left, bottom - tile.height, tile.right, bottom))
-        if face_fraction(raw) < .43:
+        if river_face_mask(np.asarray(raw, dtype=np.int16), minimum=100).mean() < .43:
             continue
-        code, distance, margin = classify(glyph(raw.transpose(SIDEWAYS)), templates)
+        feature = glyph(balance_tile_light(raw.transpose(SIDEWAYS), stride=4))
+        code, distance, margin = classify(feature, templates)
         if code is not None and code.removesuffix("r") == tile.code.removesuffix("r") and distance < .05 and margin > .001:
-            return code
+            code = five_color(code, feature)
+            if not red_visible or not code.endswith("r"):
+                return code
     return None
 
 
@@ -114,7 +119,7 @@ def public_group(strip, seat, kind, tiles, templates):
     origin = SEATS[(SEATS.index(seat) + relation) % 4]
     result = {"type": kind, "tiles": faces, "called": faces[called], "called_idx": called, "from": origin}
     if kind == "pon":
-        added = stacked_face(strip, tiles[called], templates)
+        added = stacked_face(strip, tiles[called], templates, red_visible=any(face.endswith("r") for face in faces))
         if added is not None:
             faces.insert(called + 1, added)
             result.update(type="kakan", added_idx=called + 1)
@@ -126,14 +131,15 @@ def read_strip(strip, seat, templates):
     baseline += STACK_MARGIN - 76
     rgb = np.asarray(strip, dtype=np.int16)
     red, green, blue = rgb.transpose(2, 0, 1)
-    palest = rgb.min(axis=2)
-    pale = (palest > 115) & (rgb.max(axis=2) - palest < 32)
+    neutral = (rgb.min(axis=2) > 115) & (np.ptp(rgb, axis=2) < 32)
+    tinted = tinted_face_mask(rgb)
     warm = (red > 125) & (red - green > 23) & (green - blue > 26)
 
     def integral(mask):
         return np.pad(mask, ((1, 0), (1, 0))).cumsum(0).cumsum(1)
 
-    pale_area = integral(pale)
+    pale_area = integral(neutral | tinted)
+    tinted_area = integral(tinted) if np.count_nonzero(tinted) >= 250 else None
     warm_area = integral(warm)
     image_width, image_height = strip.size
 
@@ -166,9 +172,13 @@ def read_strip(strip, seat, templates):
                 continue
             raw = strip.crop((left, top, end, bottom))
             patch = raw.transpose(SIDEWAYS) if sideways else raw
-            code, distance, _ = classify(glyph(patch), templates)
+            if tinted_area is not None and occupancy(tinted_area, left, top, end, bottom) >= .15:
+                patch = balance_tile_light(patch, stride=4)
+            feature = glyph(patch)
+            code, distance, _ = classify(feature, templates)
             if code is None or distance > .070:
                 continue
+            code = five_color(code, feature)
             if sideways:
                 above = occupancy(pale_area, left + 5, top - 15, end - 5, top - 4)
                 penalty += max(0, above - .32) * .04

@@ -24,7 +24,7 @@ def bright_face_columns(pixels, top, bottom):
     return pale.mean(axis=0) > 0.65
 
 
-def find_tiles(image):
+def find_tiles(image, *, return_boxes=False):
     width, height = image.size
     ref_width, ref_height = REFERENCE_SIZE
     if abs(width * ref_height / (height * ref_width) - 1) > 0.015:
@@ -45,7 +45,10 @@ def find_tiles(image):
         if any(gap > 14 for gap in gaps[:-1]):
             raise ValueError("Unexpected gap inside the standing hand")
     drawn = len(bounds) % 3 == 2 and len(bounds) >= 2 and gaps[-1] > 14
-    crops = [image.crop((left + 9, 952, right - 9, 1067)) for left, right in bounds]
+    boxes = [(left + 9, 952, right - 9, 1067) for left, right in bounds]
+    crops = [image.crop(box) for box in boxes]
+    if return_boxes:
+        return crops, drawn, boxes
     return crops, drawn
 
 

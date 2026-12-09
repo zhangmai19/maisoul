@@ -5,6 +5,8 @@ import os
 import unittest
 from unittest.mock import patch
 
+from PIL import Image, ImageOps
+
 import meld_reader as melds
 from table_reader import open_frame, references, template_bank
 
@@ -15,7 +17,8 @@ class MeldCacheTest(unittest.TestCase):
         root = Path(os.getenv("MAISOUL_DATA", Path(__file__).resolve().parent.parent / "data"))
         if not (root / "10.png").is_file():
             raise unittest.SkipTest("Set MAISOUL_DATA to the workspace containing the calibration frames.")
-        cls.bank = template_bank(references(root, {"10.png"}))
+        cls.examples = list(references(root, {"10.png"}))
+        cls.bank = template_bank(cls.examples)
         cls.frame = open_frame(root / "10.png")
 
     def test_skip_warp_for_confirmed_empty_seats(self):
@@ -23,6 +26,37 @@ class MeldCacheTest(unittest.TestCase):
             self.assertEqual(reader.read(self.frame, dict.fromkeys(melds.SEATS, 0)),
                              dict.fromkeys(melds.SEATS, []))
             warp.assert_not_called()
+
+    def test_across_chi_keeps_the_red_five_and_the_called_four(self):
+        group = [melds.Tile(code, 0, 56, 70, 60, 0., index == 0)
+                 for index, code in enumerate(("4m", "5mr", "6m"))]
+        self.assertEqual(melds.meld_kind(group), "chi")
+        self.assertEqual(melds.public_group(None, "across", "chi", group, self.bank),
+                         {"type": "chi", "tiles": ["4m", "5mr", "6m"], "called": "4m", "called_idx": 0,
+                          "from": "right"})
+
+    def test_across_melds_preserve_a_red_five_in_blue_light(self):
+        for codes in (("4m", "5mr", "6m"), ("5pr", "5p", "5p"), ("5sr", "5s", "5s")):
+            with self.subTest(codes=codes):
+                strip = Image.new("RGB", (690, 199), (30, 43, 35))
+                cursor = 671
+                for index, code in enumerate(reversed(codes)):
+                    raw = max((sample for name, sample in self.examples if name == code),
+                              key=lambda sample: sample.height > 100)
+                    sideways = index == 2
+                    width, height = (72, 50) if sideways else (54, 69)
+                    if sideways:
+                        raw = raw.transpose(Image.Transpose.ROTATE_90)
+                    elif code in {"5mr", "6m"}:
+                        raw = raw.resize((42, 58), Image.Resampling.BILINEAR)
+                    raw = ImageOps.expand(raw, border=3, fill=(217, 217, 213))
+                    raw = raw.resize((width - 2, height - 2), Image.Resampling.BILINEAR)
+                    raw = Image.blend(raw, Image.new("RGB", raw.size, (105, 158, 221)), .52)
+                    cursor -= width
+                    strip.paste(raw, (cursor + 1, 187 - height))
+                groups = melds.read_strip(strip, "across", self.bank).groups
+                self.assertEqual(groups, [{"type": "chi" if codes[0] == "4m" else "pon", "tiles": list(codes),
+                                           "called": codes[0], "called_idx": 0, "from": "right"}])
 
     def test_added_kan_refreshes_a_group_with_unchanged_count(self):
         for seat in ("left", "right"):

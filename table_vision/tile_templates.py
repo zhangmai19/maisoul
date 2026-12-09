@@ -5,6 +5,40 @@ from collections import defaultdict
 import numpy as np
 from PIL import Image, ImageFilter
 
+FIVES = {"5m", "5p", "5s", "5mr", "5pr", "5sr"}
+
+
+def balance_tile_light(tile, *, stride=1):
+    pixels = np.asarray(tile, dtype=np.float32)
+    y, x = tile.height // 8, tile.width // 8
+    interior = pixels[y:tile.height - y:stride, x:tile.width - x:stride]
+    if not interior.size:
+        return tile
+    surface = np.percentile(interior, 90, axis=(0, 1))
+    brightest = float(surface.max())
+    cast = brightest - float(surface.min())
+    if brightest < 175 or cast > 35:
+        # Restore ink contrast and color relative to the lit tile face.
+        gain = max(224 / max(brightest, 110), 1 + cast / 43)
+        return Image.fromarray(np.uint8(np.clip(224 + (pixels - surface) * gain, 0, 255)))
+    return tile
+
+
+def five_color(code, feature):
+    if code not in FIVES:
+        return code
+    base = code[:2]
+    # Normal five-man has red ink only below the numeral; fives of the
+    # other suits have red ink throughout the glyph only on the red copy.
+    rows = slice(0, 24) if base == "5m" else slice(None)
+    red = float(feature[1, rows].sum())
+    ink = float(feature[0, rows].sum())
+    if ink and red > max(12., .58 * ink):
+        return base + "r"
+    if red < .38 * ink:
+        return base
+    return code
+
 
 def glyph(tile, *, horizontal_margin=.10, vertical_margin=.08):
     width, height = tile.size
