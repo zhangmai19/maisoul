@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from advice import AdviceSession
-from auto_discard import (Action, AutoDiscard, Board, ButtonPlan, Controls, Discard, Observation, Plan, SwitchPlan,
+from auto_discard import (WAITING_FOR_MODEL, Action, AutoDiscard, Board, ButtonPlan, Controls, Discard, Observation, Plan, SwitchPlan,
                           choose_discard, make_observation, selected_button)
 from snapshot_advice import snapshot_discards
 from test_advice import candidate, gap_opening, rivers
@@ -71,6 +71,65 @@ def board_for_test(*, expires=2):
 
 
 class AutoDiscardTests(unittest.TestCase):
+    def test_next_draw_after_left_reaction_uses_the_model_without_waiting(self):
+        hand = "1m 2m 3m 4m 6m 2p 3p 7p 8p 1s 4s F C".split()
+        opening = {**gap_opening(hand), "dealer": "left"}
+
+        def evaluate(history):
+            if history[-1]["type"] == "dahai":
+                return [candidate("none", "跳过", 96), candidate("chi", "吃", 4, "1p", ("2p", "3p"))]
+            return [candidate("dahai", "切 九万", 98, "9m")]
+
+        advice = AdviceSession(evaluate, {})
+        advice.update(opening)
+        left = {**opening, "remaining_tiles": 69, "active_seat": "left", "rivers": rivers("", "", "", "1p"),
+                "reaction_prompt": True, "action_buttons": {"chi": (.53, .76), "none": (.68, .76)},
+                "captured_ns": 10**9, "frame_size": (1920, 1080)}
+        advice.update(left)
+        reaction = make_observation(left, advice, pending_confirmation=False, now=0, captured_now=10**9)
+        self.assertIsNotNone(reaction.left_reaction)
+        without_scores = make_observation(left, None, pending_confirmation=False, now=0, captured_now=10**9)
+        self.assertEqual(without_scores.left_reaction, reaction.left_reaction)
+
+        draw = {**left, "remaining_tiles": 68, "active_seat": "self", "drawn": "9m", "drawn_slot": True,
+                "reaction_prompt": False, "action_buttons": {}, "captured_ns": 3 * 10**9,
+                "hand_reference_size": (1920, 1080),
+                "hand_boxes": [(180 + 105 * i, 940, 268 + 105 * i, 1060) for i in range(14)]}
+        advice.update(draw)
+        next_turn = make_observation(draw, advice, pending_confirmation=False, now=2, captured_now=3 * 10**9)
+        self.assertIsNotNone(next_turn.board)
+
+        clock = SimulatedClock()
+        mouse = SimulatedMouse(clock)
+        auto = AutoDiscard(clock, random.Random(5), clock)
+        auto.enabled.set()
+        auto.update(reaction)
+        self.assertEqual(auto.next_plan(0).action.kind, "none")
+        auto.update(replace(next_turn, board=None))
+        self.assertIsNone(auto.next_plan(2))
+        auto.update(next_turn)
+        clock.now = 2
+        immediate = auto.next_plan(2)
+        self.assertIsInstance(immediate, Plan)
+        self.assertEqual(immediate.discard.tile, "9m")
+        self.assertLess(immediate.deadline, 2.3)
+        self.assertTrue(auto.execute(immediate, mouse))
+
+        for interrupted in (False, True):
+            other = AutoDiscard(clock, random.Random(5), clock)
+            other.enabled.set()
+            frame = next_turn
+            if interrupted:
+                other.update(reaction)
+                other.next_plan(0)
+                decision = list(next_turn.board.decision)
+                rivers_before = decision[5]
+                decision[5] = (rivers_before[0], (("1p", False),), *rivers_before[2:])
+                frame = replace(frame, board=replace(frame.board, decision=tuple(decision)))
+            other.update(frame)
+            self.assertIsNone(other.next_plan(2))
+            self.assertGreaterEqual(other.plan.deadline, 4)
+
     def test_prediction_is_bound_to_the_discard_when_the_call_buttons_appear(self):
         opening = {**gap_opening("1m 2m 3m 4m 6m 7p 8p 1s 2s 4s F F C".split()), "dealer": "left"}
         pon = candidate("pon", "碰 发", 81, "F", ["F", "F"])
@@ -596,6 +655,49 @@ class AutoDiscardTests(unittest.TestCase):
         changed = make_observation({**reread, "drawn": "8m"}, advice,
                                    pending_confirmation=False, now=0, captured_now=10**9)
         self.assertIsNone(changed.board)
+
+    def test_unreliable_frame_keeps_the_west_probability_and_never_sends_shanten_discard(self):
+        hand = "1m 2m 3m 4m 6m 7p 8p 1s 2s 4s F F W".split()
+        reading = {**gap_opening(hand), "remaining_tiles": 69, "drawn": "9m", "drawn_slot": True, "active_seat": "self",
+                   "frame_size": (1920, 1080), "hand_reference_size": (1920, 1080), "captured_ns": 10**9,
+                   "hand_boxes": [(180 + 105 * i, 940, 268 + 105 * i, 1060) for i in range(14)]}
+        model = lambda _: [candidate("dahai", "切 西", 65.7, "W"), candidate("dahai", "切 六万", 33.9, "6m")]
+        estimate = lambda _: [{"label": "切 一万", "_tile": "1m", "detail": "1 向听 · 8 张"}]
+        advice = AdviceSession(model, {}, estimate)
+        advice.update(reading)
+        clock = SimulatedClock()
+        mouse = SimulatedMouse(clock)
+        auto = AutoDiscard(clock, rng=random.Random(5), clock=clock)
+        auto.enabled.set()
+        auto.update(make_observation(reading, advice, pending_confirmation=False, now=0, captured_now=10**9))
+        auto.next_plan(0)
+        self.assertEqual(auto.plan.discard.tile, "W")
+
+        glitch = {**reading, "hand": ["W"] * 4 + hand[4:], "status": "inconclusive",
+                  "checks": ["more_than_four_copies"], "captured_ns": 2 * 10**9}
+        displayed = advice.update(glitch)[1]
+        self.assertEqual(displayed[0], {"label": "切 西", "prob": 65.7})
+        self.assertFalse(advice.snapshot_active)
+        auto.update(make_observation(glitch, advice, pending_confirmation=False, now=1, captured_now=2 * 10**9))
+        self.assertIsNone(auto.next_plan(4))
+        self.assertEqual(mouse.clicks, [])
+        new_riichi = {**reading, "captured_ns": 3 * 10**9, "riichi_sticks_ocr": 1}
+        self.assertIsNone(make_observation(new_riichi, advice, pending_confirmation=False,
+                                           now=2, captured_now=3 * 10**9).board)
+
+        recovered = {**reading, "captured_ns": 5 * 10**9}
+        advice.update(recovered)
+        auto.update(make_observation(recovered, advice, pending_confirmation=False, now=4, captured_now=5 * 10**9))
+        plan = auto.next_plan(4)
+        self.assertEqual(plan.discard.tile, "W")
+        clock.now = 4
+        self.assertTrue(auto.execute(plan, mouse))
+
+        shanten_only = AdviceSession(lambda _: [], {}, estimate)
+        self.assertIn("向听", shanten_only.update(recovered)[1][0]["detail"])
+        observation = make_observation(recovered, shanten_only, pending_confirmation=False, now=4, captured_now=5 * 10**9)
+        self.assertIsNone(observation.board)
+        self.assertEqual(observation.blocked, WAITING_FOR_MODEL)
 
     def test_chi_without_seat_highlight_clicks_one_of_two_identical_five_bamboo(self):
         hand = "1m 2m 3m 4m 6m 2p 3p 4p 3s 5s 5s F F".split()

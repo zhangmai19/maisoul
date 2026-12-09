@@ -1,8 +1,8 @@
 """Keep model advice attached to the last confirmed decision."""
 
 from auto_discard import Discard
-from round_tracker import (RoundTracker, SEATS, confirmed_screen_riichi, post_call_turn, riichi_payments,
-                           stick_count_confirmed)
+from round_tracker import (RoundTracker, SEATS, confirmed_screen_riichi, discard_context_matches, post_call_turn,
+                           riichi_payments, stick_count_confirmed)
 from reaction_context import partial_reaction_history
 from snapshot_advice import screen_hand
 
@@ -12,12 +12,6 @@ REACTIONS = {"chi", "pon", "daiminkan", "hora"}
 def discard_scores(candidates):
     return tuple(Discard(choice["mjai"]["pai"], choice["prob"], choice["mjai"].get("tsumogiri", False))
                  for choice in candidates if choice["mjai"]["type"] == "dahai")
-
-
-def snapshot_key(reading):
-    river = reading.get("rivers", {}).get("self", ())
-    return (reading.get("round"), reading.get("honba"), reading.get("remaining_tiles"),
-            screen_hand(reading), tuple(entry.get("pai") for entry in river))
 
 
 def format_options(candidates, phase, tile_names):
@@ -127,7 +121,6 @@ class AdviceSession:
         self.discard_candidates = ()
         self.action_choice = self.action_phase = self.action_target = self.win_choice = None
         self.reach_candidates = ()
-        self.fallback_key = None
         self.snapshot_active = False
         self.snapshot_reacting = False
         self.snapshot_position = None
@@ -143,7 +136,6 @@ class AdviceSession:
         self.discard_candidates = ()
         self.action_choice = self.action_phase = self.action_target = self.win_choice = None
         self.reach_candidates = ()
-        self.fallback_key = None
         self.snapshot_active = False
         self.snapshot_reacting = False
         self.snapshot_position = None
@@ -191,9 +183,7 @@ class AdviceSession:
                         item.pop("prob", None)
                         item["detail"] = "可选"
         self.last_decision = None
-        best = options[0].pop("_tile", None)
-        self.discard_candidates = (Discard(best, 100, best == reading.get("drawn")),) if best and not reacting else ()
-        self.fallback_key = snapshot_key(reading) if self.discard_candidates else None
+        self.discard_candidates = ()
         for option in options:
             option.pop("_tile", None)
         self.options = options
@@ -241,6 +231,7 @@ class AdviceSession:
         previous_key = self.tracker.key
         actual_prompt = bool(reading.get("reaction_prompt"))
         status = self.tracker.observe(reading)
+        reading = self.tracker.current_frame(reading)
         position = self.tracker.decision_position
         round_key = reading.get("round"), reading.get("honba")
         if self.tracker.synchronized:
@@ -284,6 +275,8 @@ class AdviceSession:
             # A score can be ready before the client's reaction buttons appear.
             self.action_target = target
         if status is not None:
+            if not self.tracker.synchronized and self.options and discard_context_matches(reading, self.last_decision):
+                return "保留本次建议 · 等待牌面", self.options
             if verified and verified.phase == "reaction" and verified.actor != 0:
                 if self.last_decision == position and self.options:
                     return "副露选择", self.options
@@ -322,7 +315,6 @@ class AdviceSession:
             self.snapshot_active = self.estimated_reaction = False
             self.set_action(candidates, phase, target)
             self.discard_candidates = ()
-            self.fallback_key = None
             if phase == "discard":
                 best = self.action_choice["type"]
                 if best == "dahai":

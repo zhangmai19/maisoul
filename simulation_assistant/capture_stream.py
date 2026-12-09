@@ -57,7 +57,6 @@ def game_window(capture, previous):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--capture-root", type=Path, required=True)
     parser.add_argument("--frames", type=Path, nargs="+", help="Replay previously captured frames for a test")
     args = parser.parse_args()
 
@@ -69,11 +68,11 @@ def main():
 
     import cv2
 
-    sys.path.insert(0, str(args.capture_root))
-    import mahjongsoul_advisor as capture
+    import windows_capture_backend as capture
 
     capture.enable_dpi_awareness()
     hwnd = 0
+    session = None
     next_sample = time.monotonic()
     while True:
         time.sleep(max(0, next_sample - time.monotonic()))
@@ -85,8 +84,13 @@ def main():
             if not target:
                 packet(b"", stamp)
                 continue
+            if session is None or target != hwnd or session.closed.is_set() or session.control.is_finished():
+                if session is not None:
+                    session.close()
+                session = None
+                session = capture.WindowCapture(target)
             hwnd = target
-            frame = capture.capture_window_client_bgr(hwnd, avoid_glare=False)
+            frame = session.frame(hwnd)
             ok, encoded = cv2.imencode(".png", frame, [cv2.IMWRITE_PNG_COMPRESSION, 1])
             packet(encoded.tobytes() if ok else b"", stamp, hwnd)
         except (RuntimeError, capture.win32gui.error):

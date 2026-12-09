@@ -28,7 +28,7 @@ from meld_reader import MeldReader
 from river_geometry import (ROWS, SIZE, TILE_WIDTH, TILE_HEIGHT, face_fraction, face_profile, river_face_mask, tile_edge,
                             tinted_face_mask, upright_tile, warp_row)
 from scoreboard import ocr_digits, read_scoreboard, repair_point_total
-from tile_templates import FIVES, balance_tile_light, classify, five_color, glyph, template_bank
+from tile_templates import FIVES, balance_tile_light, classify, five_color, glyph, template_bank, TemplateBank
 
 DORA_SLOTS = tuple((30 + index * 56, 49, 80 + index * 56, 125) for index in range(5))
 WIND_TEMPLATES = {"东": ("1.png", "7.png", "10.png"), "南": ("9.png",)}
@@ -550,15 +550,14 @@ def consistency_checks(result):
     return issues
 
 
+def profile_symbols(data, field):
+    return list(zip(data[f"{field}_labels"].tolist(), data[f"{field}_features"], strict=True))
+
+
 class TableReader:
     """Process a sequence of frames using one initialized set of recognizers."""
 
     def __init__(self, reference_root, tesseract, excluded=None):
-        templates = template_bank(references(reference_root, excluded or set()))
-        self.templates = templates
-        missing = TILE_CODES - set(templates.labels)
-        if missing and not excluded:
-            warnings.warn(f"校准缺少牌面样本 · {', '.join(sorted(missing))}", stacklevel=2)
         self.tesseract = tesseract
         config = read_calibration(reference_root)
         overrides = config.get("numbers", {})
@@ -566,15 +565,32 @@ class TableReader:
             name: (box, color, {int(value): frames for value, frames in overrides.get(name, known).items()})
             for name, (box, color, known) in COUNTERS.items()
         }
-        self.numbers = number_templates(reference_root, self.counters)
-        self.winds = []
-        frames = {}
-        for wind, paths in {**WIND_TEMPLATES, **config.get("round_winds", {})}.items():
-            candidates = reference_symbols(reference_root, paths, WIND_REGION, "cyan", frames)
-            if not candidates:
-                fallback = [name for name in WIND_TEMPLATES.get(wind, ()) if (reference_root / name).is_file()]
-                candidates = reference_symbols(reference_root, fallback, WIND_REGION, "cyan", frames)
-            self.winds.extend((wind, symbol) for symbol in candidates)
+        profile = reference_root / "reference-features.npz"
+        if profile.is_file() and not (reference_root / "hand_labels.json").is_file():
+            if excluded:
+                raise ValueError("留出测试需要原始截图和标注")
+            with np.load(profile, allow_pickle=False) as data:
+                samples = {}
+                for tile, feature in zip(data["tile_labels"].tolist(), data["tile_features"], strict=True):
+                    samples.setdefault(tile, []).append(feature)
+                templates = TemplateBank(samples)
+                self.numbers = {name: profile_symbols(data, name) for name in self.counters}
+                self.winds = profile_symbols(data, "wind")
+        else:
+            templates = template_bank(references(reference_root, excluded or set()))
+            self.numbers = number_templates(reference_root, self.counters)
+            self.winds = []
+            frames = {}
+            for wind, paths in {**WIND_TEMPLATES, **config.get("round_winds", {})}.items():
+                candidates = reference_symbols(reference_root, paths, WIND_REGION, "cyan", frames)
+                if not candidates:
+                    fallback = [name for name in WIND_TEMPLATES.get(wind, ()) if (reference_root / name).is_file()]
+                    candidates = reference_symbols(reference_root, fallback, WIND_REGION, "cyan", frames)
+                self.winds.extend((wind, symbol) for symbol in candidates)
+        self.templates = templates
+        missing = TILE_CODES - set(templates.labels)
+        if missing and not excluded:
+            warnings.warn(f"校准缺少牌面样本 · {', '.join(sorted(missing))}", stacklevel=2)
         self.meld_reader = MeldReader(templates)
         self.pool = ThreadPoolExecutor(max_workers=5)
         self.previous_round = None

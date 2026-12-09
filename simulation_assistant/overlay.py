@@ -45,11 +45,11 @@ def events_for_decision(history):
 
 
 class Simulation:
-    def __init__(self, root, data_root, dojo_root, capture_root, distro, frames, log_path):
+    def __init__(self, root, data_root, weights, capture_python, distro, frames, log_path):
         self.root = root
         self.data_root = data_root
-        self.dojo_root = dojo_root
-        self.capture_root = capture_root
+        self.weights = weights
+        self.capture_python = capture_python
         self.distro = distro
         self.frames = frames
         self.log_path = log_path
@@ -146,20 +146,13 @@ class Simulation:
                 child.terminate()
 
     def run_pipeline(self):
-        dojo_source = self.root / "vendor" / "konten-dojo"
-        capture_source = self.root / "vendor" / "mahjongsoul-capture"
-        capture_python = self.capture_root / ".venv" / "Scripts" / "python.exe"
-        weights = self.dojo_root / "weights" / "s42-inference.pth"
         script_root = Path(__file__).resolve().parent
-        if not (dojo_source / "mortal_engine.py").is_file() or not (capture_source / "mahjongsoul_advisor.py").is_file():
-            raise RuntimeError("请在 maisoul 仓库运行 git submodule update --init --recursive")
-        if not weights.is_file():
-            raise RuntimeError(f"缺少 Mortal-S42 权重 · {weights}")
+        if not self.weights.is_file():
+            raise RuntimeError(f"缺少 Mortal-S42 权重 · {self.weights}")
         wsl = shutil.which("wsl.exe")
-        if wsl is None or not capture_python.is_file():
+        if wsl is None or not self.capture_python.is_file():
             raise RuntimeError("WSL 或窗口采集环境不可用")
-        command = [str(capture_python), "-B", "-X", "utf8", str(script_root / "capture_stream.py"),
-                   "--capture-root", str(capture_source)]
+        command = [str(self.capture_python), "-B", "-X", "utf8", str(script_root / "capture_stream.py")]
         if self.frames:
             command.extend(["--frames", *(str(frame) for frame in self.frames)])
         wsl_command = [wsl, "--distribution", self.distro, "--exec"]
@@ -181,11 +174,10 @@ class Simulation:
         vision_command = wsl_command + ["env", "OMP_THREAD_LIMIT=1", "PYTHONDONTWRITEBYTECODE=1",
                                        wsl_venv if venv_available else "python3", "-u", wsl_script, "--root", wsl_root,
                                        "--references", wsl_data]
-        sys.path.insert(0, str(dojo_source))
-        from intent_analyzer import compute_discard_ukeire, count_visible_tiles
-        from mortal_engine import MortalModel, TILE_CN, V4PlayerState
+        from mortal_advice import MortalAdvice
+        from tile_stats import TILE_CN, compute_discard_ukeire, count_visible_tiles
 
-        model = MortalModel(weights_path=str(weights))
+        model = MortalAdvice(self.weights)
         self.publish({"status": "等待牌局画面", "options": []})
         capture_worker = threading.Thread(target=self.capture, args=(command,), daemon=True)
         capture_worker.start()
@@ -203,14 +195,7 @@ class Simulation:
                 return last_model[1]
             started = time.perf_counter()
             try:
-                state = V4PlayerState(0, quick_eval=False)
-                state.update_events([json.dumps(event) for event in events], encode_last=True)
-                if state.cached_mask is None or not state.cached_mask.any():
-                    return []
-                last = events[-1]
-                if last["type"] == "dahai" and last["actor"] != 0 and not state.cached_mask[38:44].any():
-                    return []
-                candidates = model.evaluate_state(state, 0)["candidates"]
+                candidates = model.evaluate(events)
                 last_model = events, candidates
                 return candidates
             except (ValueError, RuntimeError) as error:
@@ -245,11 +230,12 @@ class Simulation:
             settlement = reading.get("status") == "settlement"
             prompt = None if settlement else confirmations.prompt
             if not self.frames:
-                hand = reading.get("hand") or ()
-                hand_missing = not hand or None in hand or (reading.get("drawn_slot") and reading.get("drawn") is None)
+                current = reading if settlement else advice.tracker.current_frame(reading)
+                hand = current.get("hand") or ()
+                hand_missing = not hand or None in hand or (current.get("drawn_slot") and current.get("drawn") is None)
                 pending = confirmations.pending if prompt else None
                 hand_question = bool(hand_missing and pending and pending["target"][0] in {"hand", "drawn"})
-                self.auto.update(make_observation(reading, advice, pending_confirmation=hand_question,
+                self.auto.update(make_observation(current, advice, pending_confirmation=hand_question,
                                                   now=time.monotonic(), captured_now=time.time_ns()))
             displayed_status = "局间结算" if settlement else status
             if status == "副露选择" and not settlement and not reading.get("reaction_prompt"):
@@ -582,17 +568,17 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
     parser.add_argument("--data-root", type=Path)
-    parser.add_argument("--dojo-root", type=Path, help="Directory containing the model environment and weights")
-    parser.add_argument("--capture-root", type=Path, help="Directory containing the Windows capture environment")
+    parser.add_argument("--weights", type=Path)
+    parser.add_argument("--capture-python", type=Path, help="Python executable for Windows capture")
     parser.add_argument("--distro", default="Ubuntu")
     parser.add_argument("--frames", type=Path, nargs="+")
     parser.add_argument("--log", type=Path)
     parser.add_argument("--exit-with-source", action="store_true")
     args = parser.parse_args()
-    data = args.data_root or args.root
-    capture = args.capture_root or args.root / "vendor" / "mahjongsoul-capture"
-    dojo = args.dojo_root or args.root / "vendor" / "konten-dojo"
-    simulation = Simulation(args.root, data, dojo, capture, args.distro, args.frames, args.log)
+    data = args.data_root or args.root / "profiles"
+    capture_python = args.capture_python or Path(sys.executable).with_name("python.exe")
+    weights = args.weights or args.root / "weights" / "s42-inference.pth"
+    simulation = Simulation(args.root, data, weights, capture_python, args.distro, args.frames, args.log)
     root = tk.Tk()
     window = Overlay(root, simulation, args.exit_with_source)
     if not root.attributes("-topmost"):

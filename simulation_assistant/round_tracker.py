@@ -59,6 +59,30 @@ class Meld:
     called: int | None
     added: int | None
 
+    @classmethod
+    def from_visible(cls, group):
+        source = group.get("from")
+        tiles = tuple(group["tiles"])
+        called, added = group.get("called_idx"), group.get("added_idx")
+        if any(index is not None and (not isinstance(index, int) or not 0 <= index < len(tiles))
+               for index in (called, added)):
+            raise ValueError("等待完整副露位置")
+        return cls(group["type"], tiles, SEATS.index(source) if source else None, called, added)
+
+    def visible(self):
+        group = {"type": self.kind, "tiles": list(self.tiles)}
+        if self.called is not None and self.source is not None:
+            group.update(called=self.called_tile, called_idx=self.called, **{"from": SEATS[self.source]})
+        if self.added is not None:
+            group["added_idx"] = self.added
+        return group
+
+    def matches(self, other):
+        return (self.kind == other.kind and self.source == other.source and self.called_tile == other.called_tile
+                and Counter(self.tiles) == Counter(other.tiles)
+                and (self.tiles[self.added] if self.added is not None else None)
+                == (other.tiles[other.added] if other.added is not None else None))
+
     @property
     def called_tile(self):
         return None if self.called is None else self.tiles[self.called]
@@ -98,11 +122,7 @@ class View:
         standing = tuple(row["hand"])
         drawn = row.get("drawn")
         dora = tuple(row["dora_indicators"])
-        melds = tuple(
-            tuple(Meld(m["type"], tuple(m["tiles"]), SEATS.index(m["from"]) if m.get("from") else None,
-                       m.get("called_idx"), m.get("added_idx")) for m in row["melds"][seat])
-            for seat in SEATS
-        )
+        melds = tuple(tuple(Meld.from_visible(m) for m in row["melds"][seat]) for seat in SEATS)
         confirmed = confirmed_screen_riichi(row) | {"self"}
         rivers = tuple(tuple((entry["pai"], entry["riichi"] and seat in confirmed) for entry in row["rivers"][seat])
                        for seat in SEATS)
@@ -564,6 +584,152 @@ def reuse_known_tiles(row, position):
     return {**row, "status": "visible", "checks": [], "rivers": rivers, "dora_indicators": dora}
 
 
+def refresh_checks(reading):
+    hand = reading.get("hand")
+    melds = reading.get("melds", {})
+    tiles = [*(hand or ()), *reading.get("dora_indicators", ())]
+    tiles.extend(entry["pai"] for river in reading.get("rivers", {}).values() for entry in river)
+    tiles.extend(tile for groups in melds.values() for group in groups for tile in group["tiles"])
+    if reading.get("drawn_slot"):
+        tiles.append(reading.get("drawn"))
+    checks = set(reading.get("checks", ())) - {"unread_tiles", "more_than_four_copies", "hand_and_meld_count_conflict"}
+    if hand is None or None in tiles:
+        checks.add("unread_tiles")
+    if any(count > 4 for count in Counter(tile.removesuffix("r") for tile in tiles if tile).values()):
+        checks.add("more_than_four_copies")
+    standing = 13 - 3 * len(melds.get("self", ()))
+    if hand and len(hand) not in (standing, standing + 1):
+        checks.add("hand_and_meld_count_conflict")
+    reading["checks"] = sorted(checks)
+    reading["status"] = "inconclusive" if checks else "visible"
+
+
+def drawn_or_standing_count(row):
+    return len(row.get("hand") or ()) + bool(row.get("drawn_slot") or row.get("drawn"))
+
+
+def empty_opening_table(row):
+    rivers = row.get("rivers", {})
+    return (row.get("remaining_tiles") in (69, 70) and len(rivers) == len(SEATS) and not any(rivers.values())
+            and not any(row.get("melds", {}).values()) and not any(row.get("meld_counts", {}).values())
+            and drawn_or_standing_count(row) in (0, 13, 14))
+
+
+def discard_context_matches(row, decision, *, require_public_tiles=False):
+    if not decision or decision[1:3] != (0, "discard") or row.get("reaction_prompt"):
+        return False
+    dealer = row.get("dealer")
+    if dealer not in SEATS or decision[0] != (row.get("round"), row.get("honba"), SEATS.index(dealer)):
+        return False
+    if drawn_or_standing_count(row) != len(decision[4]):
+        return False
+    reaches = {SEATS[actor] for actor in decision[7]}
+    if confirmed_screen_riichi(row) - reaches:
+        return False
+    sticks = row.get("riichi_sticks_ocr", row.get("riichi_sticks"))
+    if sticks is not None and sticks > decision[9]:
+        return False
+    for actor, seat in enumerate(SEATS):
+        river = row.get("rivers", {}).get(seat)
+        groups = row.get("melds", {}).get(seat)
+        if river is None or groups is None or len(river) != len(decision[5][actor]) or len(groups) != len(decision[6][actor]):
+            return False
+        if require_public_tiles:
+            if any(entry.get("pai") not in (None, tile) for entry, (tile, _) in zip(river, decision[5][actor])):
+                return False
+            try:
+                if any(not Meld.from_visible(group).matches(known) for group, known in zip(groups, decision[6][actor])):
+                    return False
+            except (KeyError, ValueError, TypeError):
+                return False
+    dora = row.get("dora_indicators", ())
+    return len(dora) == len(decision[10]) and (
+        not require_public_tiles or all(at in (None, known) for at, known in zip(dora, decision[10]))
+    )
+
+
+def infer_own_call(row, position, standing, present, expected):
+    source = position.actor
+    source_river = position.rivers[source]
+    rivers = row.get("rivers", {})
+    if (position.phase != "reaction" or source == 0 or not source_river or row.get("reaction_prompt")
+            or row.get("drawn_slot") or row.get("drawn") or row.get("active_seat") not in (None, "self")
+            or expected != len(present) + 1 or len(standing) != 14 - 3 * expected):
+        return None
+    for actor, seat in enumerate(SEATS):
+        expected_river = position.rivers[actor][:-1] if actor == source else position.rivers[actor]
+        if tuple(entry.get("pai") for entry in rivers.get(seat, ())) != tuple(tile for tile, _ in expected_river):
+            return None
+        if actor != 0:
+            groups = row.get("melds", {}).get(seat, ())
+            if list(groups) != [group.visible() for group in position.melds[actor]]:
+                return None
+    current, previous = Counter(standing), Counter(position.hand)
+    removed = tuple(sorted((previous - current).elements()))
+    if current - previous or len(removed) != 2:
+        return None
+    called = source_river[-1][0]
+    bases = [tile.removesuffix("r") for tile in (called, *removed)]
+    if len(set(bases)) == 1:
+        kind = "pon"
+    elif (source == 3 and all(len(tile) == 2 and tile[1] == bases[0][1] for tile in bases)
+          and len(set(bases)) == 3 and int(max(bases)[0]) - int(min(bases)[0]) == 2):
+        kind = "chi"
+    else:
+        return None
+    relation = {3: 0, 2: 1, 1: 2}[source]
+    tiles = (*removed[:relation], called, *removed[relation:])
+    return Meld(kind, tiles, source, relation, None)
+
+
+def reuse_own_tiles(row, position):
+    """Complete an own discard or call only when the visible changes determine it."""
+    standing = row.get("hand") or ()
+    rivers = row.get("rivers", {})
+    melds = row.get("melds", {})
+    if "self" not in rivers or "self" not in melds:
+        return row
+    known = position.melds[0]
+    try:
+        visible = tuple(Meld.from_visible(group) for group in melds["self"])
+    except (KeyError, ValueError, TypeError):
+        return row
+    expected = row.get("meld_counts", {}).get("self")
+    size = drawn_or_standing_count(row)
+    before_count = 13 - 3 * len(known)
+    ordered_known = iter(known)
+    if visible != known and len(visible) <= len(known) and all(
+        any(group.matches(prior) for prior in ordered_known) for group in visible
+    ):
+        if len(visible) == len(known) or (expected in (None, len(known)) and size in (before_count, before_count + 1)
+                                          and len(row.get("dora_indicators", ())) == len(position.dora)):
+            row = {**row, "melds": {**melds, "self": [group.visible() for group in known]}}
+            visible = known
+    if standing and None not in standing and visible == known and expected == len(known) + 1:
+        call = infer_own_call(row, position, standing, visible, expected)
+        if call is not None:
+            row = {**row, "melds": {**melds, "self": [group.visible() for group in (*known, call)]}}
+
+    old_river, current_river = position.rivers[0], rivers["self"]
+    if all(entry.get("pai") in (None, tile) for entry, (tile, _) in zip(current_river, old_river)):
+        repaired = list(current_river)
+        for index, (entry, (tile, _)) in enumerate(zip(current_river, old_river)):
+            if entry.get("pai") is None:
+                repaired[index] = dict(entry, pai=tile)
+        if (position.actor == 0 and position.phase == "discard" and visible == known and expected in (None, len(known))
+                and not row.get("drawn_slot") and not row.get("drawn") and standing and None not in standing
+                and len(current_river) == len(old_river) + 1 and current_river[-1].get("pai") is None):
+            current, previous = Counter(standing), Counter(position.hand)
+            removed = list((previous - current).elements())
+            if not current - previous and len(removed) == 1:
+                repaired[-1] = dict(current_river[-1], pai=removed[0])
+        if repaired != current_river:
+            row = {**row, "rivers": {**rivers, "self": repaired}}
+    if row.get("rivers") is not rivers or row.get("melds") is not melds:
+        refresh_checks(row)
+    return row
+
+
 class RoundTracker:
     """Keep a history consistent with the visible table, with defaults for missed actions."""
 
@@ -578,6 +744,7 @@ class RoundTracker:
         self.history_inferred = False
         self.honba_provisional = False
         self.reading = None
+        self.prepared_reading = None
         self.checkpoints = deque(maxlen=3)
 
     @property
@@ -591,13 +758,18 @@ class RoundTracker:
         p = self.position
         return self.key, p.actor, p.phase, p.remaining, p.hand, p.rivers, p.melds, p.reaches, p.scores, p.sticks, p.dora
 
+    def current_frame(self, row):
+        prepared = self.prepared_reading
+        if (prepared is not None and prepared.get("captured_ns") == row.get("captured_ns")
+                and prepared.get("source_hwnd") == row.get("source_hwnd")):
+            return prepared
+        return row
+
     def observe(self, row):
         self.synchronized = False
-        self.reading = None
+        self.reading = self.prepared_reading = None
         row = reuse_table_identity(row, self.key, self.position)
-        rivers = row.get("rivers", {})
-        new_deal = (self.position and any(self.position.rivers) and len(rivers) == len(SEATS)
-                    and not any(rivers.values()) and row.get("remaining_tiles") in (69, 70))
+        new_deal = self.position and any(self.position.rivers) and empty_opening_table(row)
         continuing = (self.key and not new_deal and row.get("round") == self.key[0]
                       and row.get("dealer") == SEATS[self.key[2]])
         honba_read = row.get("honba")
@@ -607,7 +779,9 @@ class RoundTracker:
             row = {**row, "honba": self.key[1] if continuing else 0}
         if continuing and self.position and (row.get("honba") == self.key[1] or correct_honba):
             row = reuse_scores(row, self.position)
+            row = reuse_own_tiles(row, self.position)
             row = reuse_known_tiles(row, self.position)
+        self.prepared_reading = row
         try:
             goal = View.from_reading(row)
         except (KeyError, ValueError, TypeError, IndexError) as error:
@@ -616,8 +790,8 @@ class RoundTracker:
 
         same_round = self.key == goal.key or correct_honba
         # A higher OCR value alone cannot start a new round. A deal clears the rivers.
-        if same_round and self.position and self.position.remaining < 60 and not any(goal.rivers):
-            same_round = not (goal.remaining in (69, 70) and not any(goal.melds))
+        if same_round and self.position and self.position.remaining < 60 and empty_opening_table(row):
+            same_round = False
         if same_round and self.position is not None:
             goal = restore_riichi(goal, self.position)
         bases = []

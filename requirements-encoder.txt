@@ -1,0 +1,1 @@
+riichi @ https://github.com/shinkuan/Akagi/releases/download/v0.1.1-libriichi/riichi-0.1.1-cp312-none-win_amd64.whl#sha256=cbb1e64af7e4c62e4fd66869863db7bd1cc17f78276088da2e835f0c28956d95

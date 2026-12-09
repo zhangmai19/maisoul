@@ -35,3 +35,7 @@ __pycache__/
 .coverage
 .DS_Store
 Thumbs.db
+.venv-win/
+!/profiles/reference-features.npz
+!/weights/s42-inference.pth
+/vendor/

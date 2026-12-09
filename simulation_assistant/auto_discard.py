@@ -7,7 +7,7 @@ import random
 import threading
 import time
 
-from round_tracker import SEATS, post_call_forbidden, post_call_turn
+from round_tracker import SEATS, discard_context_matches, empty_opening_table, post_call_forbidden, post_call_turn
 
 MAX_FRAME_AGE = 1.65
 RETRY_VERIFY = .16
@@ -17,6 +17,7 @@ ACTION_MOVE = .15
 ACTION_NAMES = {"none": "跳过", "chi": "吃", "pon": "碰", "kan": "杠", "reach": "立直", "hora": "和牌"}
 MOVE_TIME = .18
 MOTION_LEAD = .25
+WAITING_FOR_MODEL = "等待本巡模型建议 · 向听仅供参考"
 SOUTH_FOUR = "南4局"
 ROUND_NAMES = {f"{wind}{number}局" for wind in "东南西北" for number in range(1, 5)}
 
@@ -83,6 +84,7 @@ class Board:
     drawn: str | None
     choices: tuple
     seen: float = 0.
+    decision: tuple | None = None
 
     def point(self, choice):
         if choice.tsumogiri:
@@ -172,6 +174,21 @@ class WinSwitch:
 
 
 @dataclass(frozen=True)
+class LeftReaction:
+    round_key: tuple
+    river_lengths: tuple
+    meld_counts: tuple
+    tile: str
+
+    def leads_to(self, board):
+        if board.round_key != self.round_key or board.decision is None:
+            return False
+        rivers, melds = board.decision[5:7]
+        return (tuple(map(len, rivers)) == self.river_lengths and tuple(map(len, melds)) == self.meld_counts
+                and rivers[-1][-1][0] == self.tile)
+
+
+@dataclass(frozen=True)
 class Observation:
     board: Board | None = None
     round_key: tuple | None = None
@@ -187,6 +204,7 @@ class Observation:
     win_switch: WinSwitch | None = None
     win_prompt: bool = False
     after_call: bool = False
+    left_reaction: LeftReaction | None = None
 
 
 def selected_button(reading, advice, control, own_turn, rivers, *, decline_tsumo=False, repaired=None):
@@ -290,8 +308,7 @@ def make_observation(reading, advice, *, pending_confirmation, now, captured_now
     river = rivers.get("self")
     public_river = tuple(entry.get("pai") for entry in river) if river is not None else None
     status = reading.get("status")
-    remaining = reading.get("remaining_tiles")
-    new_deal = (status == "visible" and remaining in (69, 70) and len(rivers) == len(SEATS) and not any(rivers.values()))
+    new_deal = status == "visible" and empty_opening_table(reading)
     observation = Observation(round_key=round_key, river=public_river, new_deal=new_deal)
     capture_time = reading.get("captured_ns")
     if not window or not capture_time:
@@ -346,6 +363,18 @@ def make_observation(reading, advice, *, pending_confirmation, now, captured_now
                        tuple(reading.get("reach_slots", ())), tuple(reading.get("call_groups", ())),
                        tuple(reading.get("kan_slots", ())))
     observation = replace(observation, controls=control)
+    reaction_source = getattr(advice, "action_target", None)
+    left_river = rivers.get("left", ())
+    left_tile = left_river[-1].get("pai") if left_river else None
+    # A visible chi prompt can only refer to the player on our left.
+    source_is_left = (reaction_source == ("left", left_tile)
+                      or (reaction_source is None and {"chi", "none"} <= control.buttons.keys()))
+    melds = reading.get("melds", {})
+    if (reading.get("reaction_prompt") and (control.buttons or control.groups) and left_tile and source_is_left
+            and None not in round_key and all(seat in rivers and seat in melds for seat in SEATS)):
+        observation = replace(observation, left_reaction=LeftReaction(
+            round_key, tuple(len(rivers[seat]) for seat in SEATS),
+            tuple(len(melds[seat]) for seat in SEATS), left_tile))
     south_four = round_name == SOUTH_FOUR
     win_choice = getattr(advice, "win_choice", None)
     if south_four and "hora" in control.buttons:
@@ -384,6 +413,8 @@ def make_observation(reading, advice, *, pending_confirmation, now, captured_now
         choices = choices[:1]
     if not own_turn or reading.get("reaction_prompt"):
         return replace(observation, blocked="等待确认是自己的打牌回合")
+    if advice.snapshot_active:
+        return replace(observation, blocked=WAITING_FOR_MODEL)
     if pending_confirmation or not cards or not scaled or None in cards or len(cards) % 3 != 2:
         return replace(observation, blocked="本帧手牌或坐标不完整")
     if not choices:
@@ -392,29 +423,21 @@ def make_observation(reading, advice, *, pending_confirmation, now, captured_now
         return replace(observation, blocked="庄家座位不清楚")
 
     own_melds = reading.get("melds", {}).get("self", ())
-    if advice.snapshot_active:
-        fallback_key = (round_key[1], round_key[2], remaining, cards, public_river)
-        raw_fallback = getattr(advice, "fallback_key", None)
-        local_matches = raw_fallback and raw_fallback[:2] == fallback_key[:2] and raw_fallback[3:] == fallback_key[3:]
-        if not local_matches or len(cards) != 14 - 3 * len(own_melds):
-            return replace(observation, blocked="牌面排序与当前手牌不一致")
-    else:
-        decision = getattr(advice, "last_decision", None)
-        if (not decision or decision[1:3] != (0, "discard")
-                or decision[0] != (round_key[1], round_key[2], SEATS.index(round_key[3]))
-                or tuple(sorted(cards)) != decision[4] or len(own_melds) != len(decision[6][0])
-                or len(public_river) != len(decision[5][0])
-                or any(actual not in (None, expected) for actual, (expected, _) in zip(public_river, decision[5][0]))):
-            return replace(observation, blocked="模型建议和本帧手牌或牌河对不上")
-        public_river = tuple(tile for tile, _ in decision[5][0])
-        observation = replace(observation, turn=(*round_key, public_river))
+    decision = getattr(advice, "last_decision", None)
+    synchronized = current_reading and tracker.synchronized and tracker.decision_position == decision
+    if (not discard_context_matches(reading, decision, require_public_tiles=not synchronized)
+            or tuple(sorted(cards)) != decision[4]
+            or any(actual not in (None, expected) for actual, (expected, _) in zip(public_river, decision[5][0]))):
+        return replace(observation, blocked="模型建议和本帧手牌或牌河对不上")
+    public_river = tuple(tile for tile, _ in decision[5][0])
+    observation = replace(observation, turn=(*round_key, public_river))
     if after_call:
         # Chi and pon leave a full standing hand with no draw to click.
         forbidden = post_call_forbidden(own_melds[-1])
         choices = tuple(replace(choice, tsumogiri=False) for choice in choices
                         if choice.tile.removesuffix("r") not in forbidden)
     turn = (*round_key, tuple(sorted(cards)), public_river)
-    board = Board(window, round_key, turn, expires, frame_size, cards, scaled, drawn, tuple(choices), seen)
+    board = Board(window, round_key, turn, expires, frame_size, cards, scaled, drawn, tuple(choices), seen, decision)
     if not any(board.point(choice) is not None for choice in board.choices):
         return replace(observation, blocked="模型候选没有可核对的手牌位置")
     return replace(observation, board=board)
@@ -473,6 +496,7 @@ class AutoDiscard:
         self.switch_attempt = None
         self.owned_win_switches = set()
         self.urgent_turn = None
+        self.left_reaction = None
         self.attempted = deque(maxlen=64)
         self.awaiting = None
         self.pending_action = None
@@ -493,6 +517,7 @@ class AutoDiscard:
         board = self.observation.board
         if (board is not None and board.turn == plan.board.turn and now <= board.expires
                 and board.cards == plan.board.cards and board.drawn == plan.board.drawn
+                and board.decision == plan.board.decision
                 and board.frame_size == plan.board.frame_size and self.match_previous(board, plan.discard) is not None):
             return board
         return None
@@ -641,17 +666,22 @@ class AutoDiscard:
         if observation.new_deal:
             self.clicked_settlement = None
             self.settlement_retry_at = None
+            self.left_reaction = self.urgent_turn = None
         if observation.turn and observation.turn != self.turn:
             self.turn, self.turn_started = observation.turn, observation.seen
         if not self.enabled.is_set():
             self.plan = self.awaiting = self.settlement_plan = self.pending_action = self.retry = None
+            self.left_reaction = self.urgent_turn = None
             self.deferred = None
             return self.next_switch_plan(observation, now)
         if observation.settlement:
             self.pending_action = None
             self.plan = self.awaiting = None
+            self.left_reaction = self.urgent_turn = None
             return self.next_settlement_plan(observation.settlement, now)
         self.settlement_plan = None
+        if observation.left_reaction is not None:
+            self.left_reaction = observation.left_reaction
         if observation.action is not None and observation.action.kind == "hora":
             self.pending_action = None
             return self.next_button(observation.action, now)
@@ -690,9 +720,15 @@ class AutoDiscard:
                 self.notice = "等待核对" + label
             return None
         self.pending_action = None
+        board = observation.board
+        if board is not None and self.left_reaction is not None:
+            if self.left_reaction.leads_to(board):
+                self.urgent_turn = observation.turn
+            self.left_reaction = None
         urgent = (observation.after_call or observation.win_prompt or observation.bank
                   or (self.urgent_turn is not None and self.urgent_turn == observation.turn))
-        board = observation.board
+        if board is None and observation.blocked == WAITING_FOR_MODEL:
+            self.notice = WAITING_FOR_MODEL
         if self.awaiting:
             plan = self.awaiting
             old = plan.board.turn[-1]
@@ -706,7 +742,9 @@ class AutoDiscard:
             self.plan = None
         if self.plan and board and board.turn == self.plan.board.turn and now <= board.expires:
             choice = self.plan.discard
-            if board.choices != self.plan.board.choices:
+            if board.decision != self.plan.board.decision and not self.plan.retry:
+                choice = choose_discard(board.choices, self.rng)
+            elif board.choices != self.plan.board.choices:
                 choice = self.match_previous(board, choice)
                 if choice is None and not self.plan.retry:
                     choice = choose_discard(board.choices, self.rng)

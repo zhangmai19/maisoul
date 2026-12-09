@@ -2,3 +2,4 @@
 *.py text eol=lf
 *.md text eol=lf
 *.bat text eol=crlf
+simulation_assistant/mortal_runtime/source/** -text

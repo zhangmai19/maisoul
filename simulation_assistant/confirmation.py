@@ -1,10 +1,10 @@
 """Ask about a specific missing observation and keep answers scoped to its round."""
 
-from collections import Counter
 from copy import deepcopy
 import re
 
-from round_tracker import RoundTracker, SEATS, confirmed_screen_riichi, stick_count_confirmed
+from round_tracker import (RoundTracker, SEATS, confirmed_screen_riichi, empty_opening_table, refresh_checks,
+                           stick_count_confirmed)
 
 SEAT_NAMES = dict(zip(SEATS, ("自己", "下家", "对家", "上家")))
 MELD_NAMES = {"吃": "chi", "碰": "pon", "杠": "daiminkan", "明杠": "daiminkan", "暗杠": "ankan", "加杠": "kakan"}
@@ -54,10 +54,8 @@ class Confirmations:
         scope = (reading.get("round"), reading.get("honba"), reading.get("dealer"))
         if None in scope:
             return
-        rivers = reading.get("rivers", {})
-        river_count = sum(map(len, rivers.values()))
-        new_deal = (not river_count and reading.get("remaining_tiles") in (69, 70)
-                    and self.frame and sum(map(len, self.frame.get("rivers", {}).values())) > 8)
+        new_deal = (empty_opening_table(reading) and self.frame
+                    and sum(map(len, self.frame.get("rivers", {}).values())) > 8)
         if scope != self.scope or new_deal:
             self.reset(scope)
         self.frame = reading
@@ -69,6 +67,13 @@ class Confirmations:
         if self.frame is not reading:
             return
         corrected = self.apply(reading)
+        prepared = tracker.current_frame(corrected)
+        # The visible pot can still be asking for an attribution even while
+        # the tracker is holding the previous balanced points ledger.
+        corrected = {**prepared, **{key: corrected[key] for key in ("riichi_sticks", "riichi_sticks_ocr")
+                                    if key in corrected}}
+        if self.pending and self.resolved(self.pending["target"], corrected, tracker):
+            self.pending = self.seen = None
         issue = self.find_issue(corrected, tracker, set(riichi_seats))
         if self.pending:
             return
@@ -77,6 +82,26 @@ class Confirmations:
             self.sequence += 1
             self.pending = {**issue, "id": self.sequence}
         self.seen = target
+
+    @staticmethod
+    def resolved(target, reading, tracker):
+        kind = target[0]
+        if kind == "meld":
+            return len(reading.get("melds", {}).get(target[1], ())) > target[2]
+        if not tracker.synchronized:
+            return False
+        if kind == "river":
+            _, seat, index, prefix = target
+            river = reading.get("rivers", {}).get(seat, ())
+            known = tracker.position.rivers[SEATS.index(seat)]
+            return (index < len(river) and index < len(known) and river[index].get("pai") == known[index][0]
+                    and all(tile in (None, entry.get("pai")) for tile, entry in zip(prefix, river)))
+        if kind == "drawn":
+            return hand_anchor(reading) == target[1] and bool(reading.get("drawn"))
+        if kind == "hand":
+            hand = reading.get("hand") or ()
+            return hand_anchor(reading) == target[1] and target[2] < len(hand) and hand[target[2]] is not None
+        return False
 
     def find_issue(self, reading, tracker, known_riichi):
         hand = reading.get("hand")
@@ -263,23 +288,3 @@ class Confirmations:
         if updated.get("status") == "inconclusive":
             refresh_checks(updated)
         return updated
-
-
-def refresh_checks(reading):
-    hand = reading.get("hand")
-    melds = reading.get("melds", {})
-    tiles = [*(hand or ()), *reading.get("dora_indicators", ())]
-    tiles.extend(entry["pai"] for river in reading.get("rivers", {}).values() for entry in river)
-    tiles.extend(tile for groups in melds.values() for group in groups for tile in group["tiles"])
-    if reading.get("drawn_slot"):
-        tiles.append(reading.get("drawn"))
-    corrected_checks = set(reading.get("checks", ())) - {"unread_tiles", "more_than_four_copies", "hand_and_meld_count_conflict"}
-    if hand is None or None in tiles:
-        corrected_checks.add("unread_tiles")
-    if any(count > 4 for count in Counter(tile.removesuffix("r") for tile in tiles if tile).values()):
-        corrected_checks.add("more_than_four_copies")
-    standing = 13 - 3 * len(melds.get("self", ()))
-    if hand and len(hand) not in (standing, standing + 1):
-        corrected_checks.add("hand_and_meld_count_conflict")
-    reading["checks"] = sorted(corrected_checks)
-    reading["status"] = "inconclusive" if corrected_checks else "visible"

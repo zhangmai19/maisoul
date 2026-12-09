@@ -3,49 +3,114 @@
 import argparse
 import json
 from pathlib import Path
-import sys
 
 SEATS = ("self", "right", "across", "left")
 
 
-def build_snapshot(replay, round_data, events, viewpoint):
-    from board_utils import reconstruct_kyoku_state, rotate_kyoku_state
-    from review_paipu import load_paipu_bytes
+WIND_NAMES = "东南西北"
 
-    # Reuse the same conversion and board logic as the local replay viewer.
-    clipped = {"head": replay["head"], "uuid": replay["uuid"],
-               "rounds": [{**round_data, "events": events}], "actions": events}
-    game = load_paipu_bytes(json.dumps(clipped).encode("utf-8"))
-    seat = game["pov_seat"] if viewpoint is None else viewpoint
-    board = rotate_kyoku_state(reconstruct_kyoku_state(game["rounds"][0]["events"]), seat)
-    wall = next((e["data"]["left_tile_count"] for e in reversed(events)
-                 if "left_tile_count" in e["data"]), round_data["leftTileCountStart"])
-    hand = board["human_hand"]
-    has_draw = board["has_drawn_gap"]
-    event = events[-1]
-    actor = event["data"].get("seat")
-    relative_actor = SEATS[(actor - seat) % 4] if isinstance(actor, int) and 0 <= actor < 4 else None
-    melds = []
-    for group in board["melds"]:
-        clean = []
-        for meld in group:
-            source = meld.get("from")
-            if source is not None:
-                meld = {**meld, "from": SEATS[(source - seat) % 4] if 0 <= source < 4 else None}
-            clean.append(meld)
-        melds.append(clean)
+
+def tile_code(tile):
+    if tile.endswith("z"):
+        return "ESWNPFC"[int(tile[0]) - 1]
+    if tile.startswith("0"):
+        return f"5{tile[1]}r"
+    return tile
+
+
+def tile_order(tile):
+    if len(tile) == 1:
+        return (3, "ESWNPFC".index(tile), False)
+    return ("mps".index(tile[1]), int(tile[0]), tile.endswith("r"))
+
+
+def build_snapshot(replay, round_data, events, viewpoint):
+    if viewpoint is None:
+        head = replay["head"]
+        viewpoint = next((player["seat"] for player in head["players"]
+                          if player.get("accountId") == head.get("accountId")), 0)
+
+    def relative(seat):
+        return SEATS[(seat - viewpoint) % 4]
+
+    start = events[0]["data"]
+    dealer = start["ju"]
+    hands = [[tile_code(tile) for tile in start[f"tiles{seat}"]] for seat in range(4)]
+    draws = [hand[-1] if len(hand) == 14 else None for hand in hands]
+    scores = list(start["scores"])
+    sticks = start["liqibang"]
+    wall = round_data["leftTileCountStart"]
+    doras = [tile_code(tile) for tile in round_data["dorasStart"]]
+    rivers, melds = [[] for _ in SEATS], [[] for _ in SEATS]
+    riichi = [False] * 4
+
+    for event in events:
+        data, kind = event["data"], event["type"]
+        payment = data.get("liqi")
+        if payment and "seat" in payment:
+            scores[payment["seat"]] = payment["score"]
+            sticks = payment["liqibang"]
+        if "left_tile_count" in data:
+            wall = data["left_tile_count"]
+        if data.get("doras"):
+            doras = [tile_code(tile) for tile in data["doras"]]
+        seat = data.get("seat")
+        if kind == "RecordDealTile":
+            draws[seat] = tile_code(data["tile"])
+            hands[seat].append(draws[seat])
+        elif kind == "RecordDiscardTile":
+            tile = tile_code(data["tile"])
+            hands[seat].remove(tile)
+            draws[seat] = None
+            reach = bool(data.get("is_liqi") or data.get("is_wliqi"))
+            riichi[seat] |= reach
+            rivers[seat].append({"pai": tile, "tsumogiri": data.get("moqie", False), "riichi": reach})
+        elif kind == "RecordChiPengGang":
+            call = ("chi", "pon", "daiminkan")[data["type"]]
+            tiles = [tile_code(tile) for tile in data["tiles"]]
+            source_index, source = next((i, source) for i, source in enumerate(data["froms"]) if source != seat)
+            called = tiles.pop(source_index)
+            for tile in tiles:
+                hands[seat].remove(tile)
+            rivers[source].pop()
+            offset = (source - seat) % 4
+            called_index = 0 if call == "chi" else {1: len(tiles), 2: 1, 3: 0}[offset]
+            tiles.insert(called_index, called)
+            melds[seat].append({"type": call, "tiles": tiles, "called": called, "called_idx": called_index,
+                                "from": relative(source), "from_rel": offset})
+        elif kind == "RecordAnGangAddGang":
+            tile = tile_code(data["tiles"])
+            base = tile.removesuffix("r")
+            if data["type"] == 3:
+                tiles = [held for held in hands[seat] if held.removesuffix("r") == base]
+                for held in tiles:
+                    hands[seat].remove(held)
+                melds[seat].append({"type": "ankan", "tiles": sorted(tiles, key=tile_order),
+                                    "called": None, "called_idx": None, "from": None, "from_rel": None})
+            else:
+                group = next(group for group in melds[seat] if group["type"] == "pon"
+                             and group["called"].removesuffix("r") == base)
+                held = next(held for held in hands[seat] if held.removesuffix("r") == base)
+                hands[seat].remove(held)
+                added_index = group["called_idx"] + 1
+                group["tiles"].insert(added_index, held)
+                group.update(type="kakan", added_idx=added_index)
+            draws[seat] = None
+
+    hand = hands[viewpoint].copy()
+    drawn = draws[viewpoint]
+    if drawn:
+        hand.remove(drawn)
+    seat = events[-1]["data"].get("seat")
     return {
         "replay_uuid": replay["uuid"], "raw_round_index": round_data["index"], "raw_step": events[-1]["step"],
-        "viewpoint_seat": seat, "round": board["round_label"],
-        "honba": board["honba"], "riichi_sticks": board["kyotaku"], "remaining_tiles": wall,
-        "dealer": SEATS[board["oya"]], "dora_indicators": board["dora_markers"],
-        "hand": hand[:-1] if has_draw else hand, "drawn": hand[-1] if has_draw else None,
-        "last_action": {"type": event["type"], "seat": relative_actor},
-        "players": {name: {"wind": board["seat_winds"][i], "score": board["scores"][i],
-                           "riichi": board["riichi_declared"][i], "closed_tile_count": board["opp_hand_counts"][i],
-                           "river": [{k: v for k, v in tile.items() if k != "called"}
-                                     for tile in board["discards"][i] if not tile.get("called")],
-                           "melds": melds[i]} for i, name in enumerate(SEATS)},
+        "viewpoint_seat": viewpoint, "round": f"{WIND_NAMES[start['chang']]}{dealer + 1}局",
+        "honba": start["ben"], "riichi_sticks": sticks, "remaining_tiles": wall,
+        "dealer": relative(dealer), "dora_indicators": doras, "hand": sorted(hand, key=tile_order), "drawn": drawn,
+        "last_action": {"type": events[-1]["type"], "seat": relative(seat) if seat is not None else None},
+        "players": {relative(i): {"wind": WIND_NAMES[(i - dealer) % 4], "score": scores[i], "riichi": riichi[i],
+                                  "closed_tile_count": len(hands[i]), "river": rivers[i], "melds": melds[i]}
+                    for i in range(4)},
     }
 
 
@@ -55,12 +120,8 @@ def main():
     parser.add_argument("--round-index", type=int, required=True, help="Exporter round index")
     parser.add_argument("--step", type=int, required=True, help="Inclusive raw replay event step")
     parser.add_argument("--seat", type=int, choices=range(4), help="Override the exported perspective")
-    parser.add_argument("--dojo", type=Path, default=Path(__file__).resolve().parent / "vendor" / "konten-dojo")
     parser.add_argument("--output", type=Path, required=True, help="Write the JSON to a new file")
     args = parser.parse_args()
-    if not (args.dojo / "review_paipu.py").is_file():
-        parser.error("Run git submodule update --init --recursive in maisoul to fetch the replay code.")
-    sys.path.insert(0, str(args.dojo))
 
     replay = json.loads(args.replay.read_text(encoding="utf-8-sig"))
     round_data = next((r for r in replay["rounds"] if r.get("index") == args.round_index), None)

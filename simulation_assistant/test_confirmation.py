@@ -69,6 +69,36 @@ class ConfirmationTests(unittest.TestCase):
         self.feed(later)
         self.assertIsNone(self.confirmations.prompt)
 
+    def test_own_discard_is_determined_by_the_two_hands_without_a_question(self):
+        self.feed(self.opening)
+        self.feed({**self.opening, "remaining_tiles": 69, "active_seat": "self", "drawn_slot": True, "drawn": "9m"})
+        unread = {**self.opening, "status": "inconclusive", "checks": ["unread_tiles"], "remaining_tiles": 69,
+                  "rivers": {**self.opening["rivers"], "self": [{"pai": None, "riichi": False}]}}
+        self.feed(unread)
+        self.feed(unread)
+        self.assertIsNone(self.confirmations.prompt)
+        self.assertEqual(self.advice.tracker.position.rivers[0], (("9m", False),))
+        self.assertEqual(self.advice.tracker.history[-1]["pai"], "9m")
+        self.assertIsNone(unread["rivers"]["self"][0]["pai"])
+
+    def test_unique_own_chi_is_recovered_and_reused_if_the_meld_is_unread_again(self):
+        hand = "1m 2m 3m 4m 6m 2p 3p 4p 3s 5s 5s F F".split()
+        opening = {**gap_opening(hand), "dealer": "left"}
+        self.feed(opening)
+        self.feed({**opening, "remaining_tiles": 69, "active_seat": "left", "rivers": rivers("", "", "", "1p")})
+        unseen = {**opening, "remaining_tiles": 69, "active_seat": "self", "meld_counts": {"self": 1},
+                  "status": "inconclusive", "checks": ["hand_and_meld_count_conflict"],
+                  "hand": [tile for tile in hand if tile not in ("2p", "3p")]}
+        self.feed(unseen)
+        self.assertTrue(self.advice.tracker.synchronized)
+        meld = self.advice.tracker.position.melds[0][0]
+        self.assertEqual((meld.kind, meld.called_tile, meld.consumed), ("chi", "1p", ("2p", "3p")))
+        self.feed(unseen)
+        self.feed(unseen)
+        self.assertIsNone(self.confirmations.prompt)
+        self.assertEqual(self.advice.tracker.current_frame(unseen)["melds"]["self"], [meld.visible()])
+        self.assertFalse(unseen["melds"]["self"])
+
     def test_riichi_choice_and_meld_input_change_the_reading(self):
         opening = {**self.opening, "dealer": "left"}
         self.feed(opening)

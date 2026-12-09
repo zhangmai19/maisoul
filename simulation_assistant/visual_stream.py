@@ -10,6 +10,7 @@ import subprocess
 import sys
 from time import perf_counter
 
+import numpy as np
 from PIL import Image
 
 from capture_protocol import HEADER
@@ -32,37 +33,43 @@ def main():
 
     data = args.references or args.root
     config = read_calibration(data)
-    default_reference = config.get("reaction_reference", "live-recognition-sample/edge-mgzk0xz7/12.png")
-    paths = config.get("reaction_references", [default_reference]) or []
-    if isinstance(paths, str):
-        paths = [paths]
-    reactions = []
-    for path in paths:
-        if not path:
-            continue
-        try:
-            template = skip_reference(open_frame(data / path))
-        except (OSError, ValueError) as error:
-            print(f"已跳过不可用的跳过按钮样本 {path} · {error}", file=sys.stderr)
-        else:
-            if template.any():
-                reactions.append(template)
-    win_captions = []
-    win_paths = config.get("win_references", ("15.png",)) or ()
-    if isinstance(win_paths, str):
-        win_paths = (win_paths,)
-    for path in win_paths:
-        reference = data / path
-        if not reference.is_file():
-            continue
-        try:
-            image = open_frame(reference)
-            point = action_buttons(image, reactions).get("hora")
-            caption = win_caption(image, point) if point else None
-            if caption is not None:
-                win_captions.append(caption)
-        except (OSError, ValueError) as error:
-            print(f"已跳过不可用的和牌按钮样本 {path} · {error}", file=sys.stderr)
+    profile = data / "reference-features.npz"
+    if profile.is_file() and not (data / "hand_labels.json").is_file():
+        with np.load(profile, allow_pickle=False) as saved:
+            reactions = list(saved["skip_features"])
+            win_captions = list(saved["win_features"])
+    else:
+        default_reference = config.get("reaction_reference", "live-recognition-sample/edge-mgzk0xz7/12.png")
+        paths = config.get("reaction_references", [default_reference]) or []
+        if isinstance(paths, str):
+            paths = [paths]
+        reactions = []
+        for path in paths:
+            if not path:
+                continue
+            try:
+                template = skip_reference(open_frame(data / path))
+            except (OSError, ValueError) as error:
+                print(f"已跳过不可用的跳过按钮样本 {path} · {error}", file=sys.stderr)
+            else:
+                if template.any():
+                    reactions.append(template)
+        win_captions = []
+        win_paths = config.get("win_references", ("15.png",)) or ()
+        if isinstance(win_paths, str):
+            win_paths = (win_paths,)
+        for path in win_paths:
+            reference = data / path
+            if not reference.is_file():
+                continue
+            try:
+                image = open_frame(reference)
+                point = action_buttons(image, reactions).get("hora")
+                caption = win_caption(image, point) if point else None
+                if caption is not None:
+                    win_captions.append(caption)
+            except (OSError, ValueError) as error:
+                print(f"已跳过不可用的和牌按钮样本 {path} · {error}", file=sys.stderr)
     tesseract = shutil.which("tesseract")
     if tesseract is None:
         raise RuntimeError("Tesseract was not found in WSL.")
