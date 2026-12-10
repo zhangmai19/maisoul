@@ -1002,6 +1002,165 @@ class AutoDiscardTests(unittest.TestCase):
         self.assertIsNotNone(obs.board)
         self.assertEqual(obs.board.choices[0].tile, "2m")
 
+    def test_reach_pending_action_survives_transient_river_misread_and_truncation(self):
+        clock = SimulatedClock()
+        auto = AutoDiscard(clock, random.Random(5), clock)
+        auto.enabled.set()
+        board = board_for_test()
+        scope = (*board.round_key, ("1m", "2p", "3s"))
+        controls = Controls(scope, board.frame_size, 0, 2, {"reach": (.53, .76)}, board.cards,
+                            board.boxes, board.drawn, (), ())
+        choices = (Discard("5mr", 78.1), Discard("5m", 9.4, True))
+        previous = Action("reach", replace(controls, scope=(*scope, None)), (.53, .76), reaches=choices)
+        auto.pending_action = (previous, 0.0)
+
+        # Frame 1 after clicking reach: transient river misread (more_than_four_copies) & no reach_slots yet.
+        misread = replace(controls, scope=(*board.round_key, ("1m", "9p", "3s")), seen=.3, expires=2.0,
+                          buttons={}, reach_slots=())
+        auto.update(Observation(controls=misread))
+        clock.now = .3
+        self.assertIsNone(auto.next_plan(.3))
+        self.assertIsNotNone(auto.pending_action)
+
+        # Frame 2: reach picker highlights legal discard tiles even if river is truncated by animation.
+        picker = replace(controls, scope=(*board.round_key, ("1m",)), seen=.6, expires=2.0,
+                         buttons={}, reach_slots=(1, 2))
+        auto.update(Observation(controls=picker))
+        clock.now = .6
+        followup = auto.next_plan(.6)
+        self.assertIsInstance(followup, ButtonPlan)
+        self.assertTrue(followup.action.follows)
+        self.assertEqual(followup.action.tiles, ("5mr",))
+
+        # A brand-new discard added to our river does invalidate pending_action.
+        auto.pending_action = (previous, 0.0)
+        new_discard = replace(controls, scope=(*board.round_key, ("1m", "2p", "3s", "5mr")), seen=.9, expires=2.0,
+                              buttons={}, reach_slots=(1,))
+        auto.update(Observation(controls=new_discard))
+        clock.now = .9
+        self.assertIsNone(auto.next_plan(.9))
+        self.assertIsNone(auto.pending_action)
+
+    def test_chi_choice_panel_truncating_own_river_and_red_five_fallback(self):
+        auto = AutoDiscard(threading.Event())
+        auto.enabled.set()
+        board = board_for_test()
+        scope = (*board.round_key, ("1m", "2p", "3s", "4m", "5m", "6m", "7m"))
+        base_control = Controls(scope, board.frame_size, 0, 2, {"chi": (.53, .76), "none": (.68, .76)},
+                                (), (), None, (), ())
+        previous = Action("chi", replace(base_control, scope=(*scope, ("left", 11, "4p"))),
+                          (.53, .76), ("3p", "5pr"))
+        auto.pending_action = (previous, 0.0)
+
+        # Choice panel truncates own river row 2 AND thumbnail OCR reads 5pr as 5p.
+        truncated_scope = (*board.round_key, ("1m", "2p", "3s", "4m", "5m", "6m"))
+        panel_control = Controls(truncated_scope, board.frame_size, .6, 2.5, {}, (), (), None, (),
+                                 ((("3p", "5p"), (.60, .77)), (("5p", "6p"), (.73, .77))))
+        auto.update(Observation(controls=panel_control))
+        plan = auto.next_plan(.6)
+        self.assertIsInstance(plan, ButtonPlan)
+        self.assertTrue(plan.action.follows)
+        self.assertEqual(plan.action.target, (.60, .77))
+
+        # Ambiguous base-tile fallback (two distinct positions both reading 3p+5p) must NOT guess.
+        auto.pending_action = (previous, 0.0)
+        ambiguous = replace(panel_control, groups=((("3p", "5p"), (.60, .77)), (("3p", "5p"), (.73, .77))))
+        self.assertIsNone(auto.follow_action(ambiguous))
+
+    def test_awaiting_discard_waits_for_none_river_tile_before_confirming(self):
+        auto = AutoDiscard(threading.Event(), random.Random(5))
+        auto.enabled.set()
+        board = board_for_test()
+        auto.update(Observation(board, bank=True))
+        plan = auto.next_plan(0)
+        auto.awaiting = plan
+        auto.retry = (board.turn, 1.0, plan.discard)
+
+        # First landing frame has None tile face -> do not emit "牌河已变化", clear retry, wait.
+        auto.update(Observation(round_key=board.round_key, river=(None,)))
+        self.assertIsNone(auto.next_plan(.3))
+        self.assertIsNotNone(auto.awaiting)
+        self.assertIsNone(auto.retry)
+        self.assertNotEqual(auto.notice, "牌河已变化")
+
+        # Next frame settles to the expected tile -> confirm cleanly.
+        auto.update(Observation(round_key=board.round_key, river=(plan.discard.tile,)))
+        self.assertIsNone(auto.next_plan(.5))
+        self.assertIsNone(auto.awaiting)
+        self.assertEqual(auto.notice, "已确认打出 " + plan.discard.tile)
+
+    def test_auto_tsumo_with_win_switch_shows_waiting_notice(self):
+        hand = "1m 2m 3m 4m 6m 7p 8p 1s 2s 4s F F C".split()
+        opening = gap_opening(hand)
+        tsumo = candidate("hora", "自摸", 100.0)
+        advice = AdviceSession(lambda _h: [tsumo], {})
+        advice.update(opening)
+        turn = {
+            **opening, "remaining_tiles": 69, "captured_ns": 10**9, "frame_size": (1920, 1080),
+            "active_seat": "self", "drawn": "9m", "drawn_slot": True,
+            "hand_reference_size": (1920, 1080),
+            "hand_boxes": [(200 + i * 90, 945, 275 + i * 90, 1065) for i in range(14)],
+            "auto_win_switch": {"point": (.10, .90), "on": True},
+        }
+        advice.update(turn)
+        obs = make_observation(turn, advice, pending_confirmation=False, now=0, captured_now=10**9)
+        self.assertEqual(obs.blocked, "等待客户端自动和牌")
+
+    def test_phantom_hora_alongside_skip_allows_model_skip_when_no_legal_win(self):
+        hand = "1m 2m 3m 4m 6m 7p 8p 2s 3s 4s F F C".split()
+        opening = {**gap_opening(hand), "dealer": "left"}
+        skip = candidate("none", "跳过", 100.0)
+        chi = candidate("chi", "吃", 0.0, "4s", ("2s", "3s"))
+        chi["mjai"].update(actor=0, target=3)
+        advice = AdviceSession(lambda _h: [skip, chi], {})
+        advice.update(opening)
+        prompt = {
+            **opening, "remaining_tiles": 69, "captured_ns": 10**9, "frame_size": (1920, 1080),
+            "active_seat": "left", "reaction_prompt": True, "rivers": rivers("", "", "", "4s"),
+            "action_buttons": {"none": (.68, .76), "hora": (.53, .76)}, "win_button_verified": False,
+        }
+        self.assertEqual(advice.update(prompt)[0], "副露选择")
+        obs = make_observation(prompt, advice, pending_confirmation=False, now=0, captured_now=10**9)
+        self.assertIsNone(obs.blocked)
+        self.assertIsNotNone(obs.action)
+        self.assertEqual(obs.action.kind, "none")
+
+    def test_action_buttons_ignores_uniform_green_felt_ghost_in_upper_row(self):
+        import numpy as np
+        from PIL import Image
+        from reaction_prompt import action_buttons
+
+        # Uniform dark neutral background with a fake skip anchor matched via patch.
+        arr = np.full((1080, 1920, 3), 30, dtype=np.uint8)
+        ax, ay = 1300, 810
+        # Real chi button at row=0, col=1 (cx=1015, cy=810): bright text + green body below dark strip.
+        cx, cy = ax - 285, ay
+        arr[cy - 40:cy + 15, cx - 40:cx + 60] = (230, 230, 230)  # bright lettering
+        arr[cy - 5:cy + 40, cx + 32:cx + 80] = (40, 140, 70)     # green chi ribbon (above strip stays dark=30)
+        # Ghost in upper row (row=1, col=1): white river tile + UNIFORM green table felt both above & below.
+        gx, gy = ax - 285, ay - 129
+        arr[gy - 62:gy + 44, gx - 90:gx + 123] = (40, 130, 65)   # uniform green table mat everywhere
+        arr[gy - 40:gy + 10, gx - 40:gx + 20] = (235, 235, 235)  # white river tile passing bright check
+        img = Image.fromarray(arr)
+        with unittest.mock.patch("reaction_prompt.find_skip", return_value=(ax, ay)):
+            detected = action_buttons(img, [np.ones((10, 10), dtype=bool)])
+        self.assertEqual(set(detected.keys()), {"none", "chi"})
+
+    def test_west_round_disables_client_auto_win_like_south_four(self):
+        from auto_discard import WinSwitch
+
+        auto = AutoDiscard(threading.Event())
+        auto.enabled.set()
+        west_switch = WinSwitch(1, "西1局", (1920, 1080), (.02, .57), True, 0.0, 5.0)
+        req = auto.win_switch_request(Observation(win_switch=west_switch), 0.5)
+        self.assertIsNotNone(req)
+        self.assertFalse(req[1])  # desired=False in West round
+
+        south_three = WinSwitch(1, "南3局", (1920, 1080), (.02, .57), False, 0.0, 5.0)
+        req2 = auto.win_switch_request(Observation(win_switch=south_three), 0.5)
+        self.assertIsNotNone(req2)
+        self.assertTrue(req2[1])  # desired=True in South 3
+
 
 if __name__ == '__main__':
     unittest.main()

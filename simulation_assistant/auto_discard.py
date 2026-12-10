@@ -22,6 +22,11 @@ SOUTH_FOUR = "南4局"
 ROUND_NAMES = {f"{wind}{number}局" for wind in "东南西北" for number in range(1, 5)}
 
 
+def is_all_last_round(round_name):
+    """South 4 and sudden-death West rounds require Mortal to evaluate whether to win or pass."""
+    return bool(round_name and (round_name == SOUTH_FOUR or round_name.startswith("西")))
+
+
 def cursor_path(origin, destination, rect, steps):
     x, y = origin
     end_x, end_y = destination
@@ -376,7 +381,7 @@ def make_observation(reading, advice, *, pending_confirmation, now, captured_now
         observation = replace(observation, left_reaction=LeftReaction(
             round_key, tuple(len(rivers[seat]) for seat in SEATS),
             tuple(len(melds[seat]) for seat in SEATS), left_tile))
-    south_four = round_name == SOUTH_FOUR
+    south_four = is_all_last_round(round_name)
     win_choice = getattr(advice, "win_choice", None)
     if south_four and "hora" in control.buttons:
         observation = replace(observation, win_prompt=True)
@@ -400,8 +405,7 @@ def make_observation(reading, advice, *, pending_confirmation, now, captured_now
                 return replace(observation, blocked="客户端自动和牌已开启")
             return replace(observation, controls=control, action=win)
         phantom_win = (
-            "none" not in control.buttons
-            and not reading.get("win_button_verified")
+            not reading.get("win_button_verified")
             and current_reading and tracker is not None and tracker.synchronized
             and getattr(advice, "last_decision", None) == tracker.decision_position
             and win_choice is None
@@ -427,6 +431,8 @@ def make_observation(reading, advice, *, pending_confirmation, now, captured_now
     if pending_confirmation or not cards or not scaled or None in cards or len(cards) % 3 != 2:
         return replace(observation, blocked="本帧手牌或坐标不完整")
     if not choices:
+        if win_choice and observation.win_switch and observation.win_switch.on and not south_four:
+            return replace(observation, blocked="等待客户端自动和牌")
         return replace(observation, blocked="当前建议没有可点击的弃牌")
     if round_key[3] not in SEATS:
         return replace(observation, blocked="庄家座位不清楚")
@@ -510,6 +516,8 @@ class AutoDiscard:
         self.awaiting = None
         self.pending_action = None
         self.retry = None
+        self._retry_counts = {}
+        self._virtual_mouse = False
         self.deferred = None
         self.pointer_interrupted = False
         self.input_at = None
@@ -578,8 +586,23 @@ class AutoDiscard:
         return bool(visible and len(visible) < 4 and all(tile.removesuffix("r") == base for tile in visible))
 
     @staticmethod
+    def matches_group_base(previous, group):
+        """Fallback matching ignoring red-five tint when chi/pon thumbnails drop redness."""
+        if previous.kind not in {"chi", "pon"}:
+            return False
+        base = lambda tiles: tuple(sorted(tile.removesuffix("r") for tile in tiles))
+        target = base(group)
+        wanted = previous.tiles
+        anchor = previous.control.scope[-1]
+        with_called = (*wanted, anchor[2]) if anchor else wanted
+        candidates = {base(wanted), base(with_called)}
+        if previous.option_tiles:
+            candidates.add(base(previous.option_tiles))
+        return target in candidates
+
+    @staticmethod
     def same_control_scope(before, current):
-        """Allow river tiles temporarily occluded by a chi/pon/kan choice panel."""
+        """Keep pending_action alive through panel occlusion or transient river misreads."""
         if len(before) != len(current):
             return False
         for old, new in zip(before[:-1], current[:-1]):
@@ -588,9 +611,7 @@ class AutoDiscard:
         old_river, new_river = before[-1], current[-1]
         if old_river is None or new_river is None:
             return True
-        return len(old_river) == len(new_river) and all(
-            a is None or b is None or a == b for a, b in zip(old_river, new_river)
-        )
+        return len(new_river) <= len(old_river)
 
     def follow_action(self, current):
         if self.pending_action is None:
@@ -610,6 +631,8 @@ class AutoDiscard:
                     return self.hand_selection(previous, current, index)
         elif previous.tiles and current.groups:
             matches = [tuple(point) for group, point in current.groups if self.matches_group(previous, group)]
+            if not matches:
+                matches = [tuple(point) for group, point in current.groups if self.matches_group_base(previous, group)]
             if matches and all(math.dist(matches[0], point) < .025 for point in matches):
                 return Action(previous.kind, current, matches[0], previous.tiles, follows=True)
         elif previous.kind == "kan" and before.scope[-1] is None and before.boxes and not current.buttons:
@@ -651,7 +674,7 @@ class AutoDiscard:
             return None
         automatic = self.enabled.is_set()
         if automatic and switch.round_name:
-            desired = switch.round_name != SOUTH_FOUR
+            desired = not is_all_last_round(switch.round_name)
             if desired and self.pending_action:
                 return None
         elif not automatic and switch.window in self.owned_win_switches:
@@ -692,10 +715,12 @@ class AutoDiscard:
             self.clicked_settlement = None
             self.settlement_retry_at = None
             self.left_reaction = self.urgent_turn = None
+            self._retry_counts.clear()
         if observation.turn and observation.turn != self.turn:
             self.turn, self.turn_started = observation.turn, observation.seen
         if not self.enabled.is_set():
             self.plan = self.awaiting = self.settlement_plan = self.pending_action = self.retry = None
+            self._retry_counts.clear()
             self.left_reaction = self.urgent_turn = None
             self.deferred = None
             return self.next_switch_plan(observation, now)
@@ -758,10 +783,12 @@ class AutoDiscard:
             old = plan.board.turn[-1]
             river = self.observation.river
             if self.observation.round_key == plan.board.round_key and river and len(river) > len(old) and river[:len(old)] == old:
-                self.notice = "已确认打出 " + plan.discard.tile if river[len(old)] == plan.discard.tile else "牌河已变化"
                 if self.retry and self.retry[0] == plan.board.turn:
                     self.retry = None
-                self.awaiting = None
+                landed = river[len(old)]
+                if landed is not None:
+                    self.notice = "已确认打出 " + plan.discard.tile if landed == plan.discard.tile else "牌河已变化"
+                    self.awaiting = None
         if self.plan and board and board.turn != self.plan.board.turn:
             self.plan = None
         if self.plan and board and board.turn == self.plan.board.turn and now <= board.expires:
@@ -807,6 +834,7 @@ class AutoDiscard:
             try:
                 if mouse is None:
                     mouse = create_mouse()
+                    self._virtual_mouse = bool(getattr(mouse, "virtual_cursor", False))
                 if mouse.escape_pressed():
                     self.enabled.clear()
                     continue
@@ -867,7 +895,11 @@ class AutoDiscard:
             if isinstance(plan, Plan) and not plan.retry:
                 self.plan = plan
             return
-        self.retry = (None if plan.retry or self.pointer_interrupted
+        max_retries = 2 if getattr(self, "_virtual_mouse", False) else 1
+        retry_count = self._retry_counts.get(key, 0) + (1 if plan.retry else 0)
+        if plan.retry:
+            self._retry_counts[key] = retry_count
+        self.retry = (None if retry_count >= max_retries or self.pointer_interrupted
                       else (key, self.input_at + RETRY_VERIFY, selection))
 
     def record_switch_attempt(self, plan, clicked):
@@ -953,14 +985,23 @@ class AutoDiscard:
             return now <= plan.expires and stable and available_at(destination)
 
         def park():
-            if hand_top is None or self.pointer_interrupted or mouse.cursor() != destination:
+            if hand_top is None or self.pointer_interrupted:
                 return
-            # Clear a tile we raised, including when a newer frame cancelled the click.
-            parked = (destination[0], top + max(0, math.floor(hand_top - .10 * height)))
-            self.move_cursor(mouse, destination, parked, rect, self.clock() + .17,
+            current = mouse.cursor()
+            if current == origin and current != destination:
+                return
+            if current != destination and current[1] < top + hand_top - 20:
+                return
+            # Clear a tile we raised, including when a newer frame cancelled mid-move.
+            parked = (current[0], top + max(0, math.floor(hand_top - .10 * height)))
+            if getattr(mouse, "virtual_cursor", False):
+                mouse.move(parked)
+                return
+            self.move_cursor(mouse, current, parked, rect, self.clock() + .17,
                              lambda: available_at(parked), steps=8)
 
-        if not self.move_cursor(mouse, origin, destination, rect, plan.deadline, ready):
+        move_steps = 3 if getattr(mouse, "virtual_cursor", False) else 10
+        if not self.move_cursor(mouse, origin, destination, rect, plan.deadline, ready, steps=move_steps):
             self.input_result = ("鼠标被手动移动" if self.pointer_interrupted
                                  else getattr(mouse, "rect_issue", None) or "移动时未通过目标核对")
             if origin != destination:

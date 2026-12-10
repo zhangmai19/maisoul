@@ -2,9 +2,9 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
-from meld_reader import Tile, allowed_orientations, valid_meld_prefix
+from meld_reader import CachedStrip, MeldReader, StripReading, Tile, allowed_orientations, valid_meld_prefix
 from scoreboard import repair_point_total
-from table_reader import enforce_unique_red_fives
+from table_reader import enforce_unique_red_fives, is_west_wind_symbol, reconcile_wall_and_rivers
 
 
 class ScoreRecoveryTests(unittest.TestCase):
@@ -82,3 +82,109 @@ class ScoreRecoveryTests(unittest.TestCase):
         self.assertEqual(allowed_orientations([tile("3p"), tile("3p"), tile("back")]), (False,))
         self.assertTrue(valid_meld_prefix(tile("back"), [tile("3p"), tile("3p"), tile("back")]))
         self.assertFalse(valid_meld_prefix(tile("3p"), [tile("3p"), tile("3p"), tile("back")]))
+
+    def test_wall_conservation_repairs_digit_drop_without_overwriting_on_truncated_river(self):
+        def sample_result(wall, river_total, *, unread=False):
+            per_seat = river_total // 4
+            extra = river_total % 4
+            tiles = [{"pai": "1m", "riichi": False}] * per_seat
+            rivers = {
+                "self": list(tiles) + ([{"pai": None if unread else "2m", "riichi": False}] if extra > 0 else []),
+                "right": list(tiles) + ([{"pai": "3m", "riichi": False}] if extra > 1 else []),
+                "across": list(tiles) + ([{"pai": "4m", "riichi": False}] if extra > 2 else []),
+                "left": list(tiles),
+            }
+            return {
+                "hand": ["1p"] * 13,
+                "drawn_slot": False,
+                "drawn": None,
+                "dora_indicators": ["5s"],
+                "melds": {"self": [], "right": [], "across": [], "left": []},
+                "closed_tile_counts": {"self": 13, "right": 13, "across": 13, "left": 13},
+                "rivers": rivers,
+                "scores": {"self": 25000, "right": 25000, "across": 25000, "left": 25000},
+                "riichi_sticks": 0,
+                "remaining_tiles": wall,
+            }
+
+        # Digit-dropped wall (42 -> 2) repairs cleanly even with an unread tile when within previous_wall.
+        dropped = sample_result(wall=2, river_total=28, unread=True)
+        pop, mismatch = reconcile_wall_and_rivers(dropped, previous_wall=43)
+        self.assertTrue(pop)
+        self.assertFalse(mismatch)
+        self.assertEqual(dropped["remaining_tiles"], 42)
+
+        # Truncated river during banner (true wall=34, occluded river implies 43) must NOT overwrite wall upward.
+        occluded = sample_result(wall=34, river_total=27)
+        pop, mismatch = reconcile_wall_and_rivers(occluded, previous_wall=35)
+        self.assertTrue(pop)
+        self.assertTrue(mismatch)
+        self.assertEqual(occluded["remaining_tiles"], 34)
+
+        # Late-game truncated river (true wall=5, occluded river implies 23) must NOT overwrite wall upward.
+        late_occluded = sample_result(wall=5, river_total=47)
+        pop, mismatch = reconcile_wall_and_rivers(late_occluded, previous_wall=8)
+        self.assertTrue(pop)
+        self.assertTrue(mismatch)
+        self.assertEqual(late_occluded["remaining_tiles"], 5)
+
+    def test_truncated_sub_thousand_score_requires_ocr_confirmation(self):
+        scores = dict(zip(("self", "right", "across", "left"), (700, 15100, 46200, 10500)))
+        # Without image/pool or unconfirmed OCR, never fabricate.
+        self.assertEqual(repair_point_total(None, scores, 0, None, None), scores)
+        with ThreadPoolExecutor(max_workers=1) as pool, patch("scoreboard.prepare_digits", return_value=None):
+            with patch("scoreboard.recognize_digits", return_value=700):
+                self.assertEqual(repair_point_total(object(), scores, 0, "tesseract", pool), scores)
+            with patch("scoreboard.recognize_digits", return_value=28200):
+                self.assertEqual(
+                    repair_point_total(object(), scores, 0, "tesseract", pool),
+                    {**scores, "self": 28200},
+                )
+
+    def test_west_wind_symbol_detects_closed_box_and_rejects_open_bottom(self):
+        import numpy as np
+
+        west = np.zeros((48, 32), dtype=np.float32)
+        west[1:7, 2:30] = 1.0       # top bar
+        west[16:46, 3:8] = 1.0      # left wall
+        west[16:46, 24:29] = 1.0    # right wall
+        west[41:47, 3:29] = 1.0     # closed bottom bar
+        west[7:30, 12:15] = 1.0     # inner strokes
+        west[7:30, 18:21] = 1.0
+        self.assertTrue(is_west_wind_symbol(west))
+
+        open_bottom = west.copy()
+        open_bottom[40:, :] = 0.0
+        open_bottom[40:, 14:18] = 1.0
+        self.assertFalse(is_west_wind_symbol(open_bottom))
+        self.assertFalse(is_west_wind_symbol(None))
+
+    def test_provisional_ghost_meld_cache_is_replaced_by_confirmed_count(self):
+        from concurrent.futures import Future
+        from PIL import Image
+
+        reader = object.__new__(MeldReader)
+        reader.cache = {}
+        strip = Image.new("RGB", (600, 180), (0, 0, 0))
+        ankan = [{"type": "ankan", "tiles": ["1m", "1m", "1m", "1m"]}]
+        ghost = [*ankan, {"type": "daiminkan", "tiles": ["P", "P", "P", "P"], "called": "P", "called_idx": 0, "from": "self"}]
+
+        # Frame 1 (animation, expected=None): hallucinates 2 melds -> cached provisionally (confirmed=False).
+        f1 = Future()
+        f1.set_result(StripReading(ghost, ()))
+        res1 = reader.finish_read(({"self": [], "across": [], "left": []}, {"right": (strip, b"p1", None, f1)}))
+        self.assertEqual(len(res1["right"]), 2)
+        self.assertFalse(reader.cache["right"].confirmed)
+
+        # Frame 2 (stable, expected=1): reads true 1 meld -> MUST replace provisional ghost cache.
+        f2 = Future()
+        f2.set_result(StripReading(ankan, ()))
+        res2 = reader.finish_read(({"self": [], "across": [], "left": []}, {"right": (strip, b"p2", 1, f2)}))
+        self.assertEqual(res2["right"], ankan)
+        self.assertTrue(reader.cache["right"].confirmed)
+
+        # Frame 3 (transient blur, expected=None, reads 0): confirmed 1-meld cache IS preserved.
+        f3 = Future()
+        f3.set_result(StripReading([], ()))
+        res3 = reader.finish_read(({"self": [], "across": [], "left": []}, {"right": (strip, b"p3", None, f3)}))
+        self.assertEqual(res3["right"], ankan)

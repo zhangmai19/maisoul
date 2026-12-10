@@ -15,6 +15,7 @@ import tkinter as tk
 from advice import AdviceSession
 from auto_discard import AutoDiscard, make_observation
 from capture_protocol import HEADER
+from cdp_client import CdpMouse
 from confirmation import Confirmations
 from round_tracker import SEATS
 from snapshot_advice import legal_reach_discards, snapshot_discards, snapshot_reactions
@@ -45,7 +46,8 @@ def events_for_decision(history):
 
 
 class Simulation:
-    def __init__(self, root, data_root, weights, capture_python, distro, frames, log_path):
+    def __init__(self, root, data_root, weights, capture_python, distro, frames, log_path, cdp_port=0,
+                 cdp_host="127.0.0.1"):
         self.root = root
         self.data_root = data_root
         self.weights = weights
@@ -53,6 +55,8 @@ class Simulation:
         self.distro = distro
         self.frames = frames
         self.log_path = log_path
+        self.cdp_port = cdp_port
+        self.cdp_host = cdp_host
         self._log_file = None
         self._log_lock = threading.Lock()
         self.stop = threading.Event()
@@ -171,6 +175,8 @@ class Simulation:
         command = [str(self.capture_python), "-B", "-X", "utf8", str(script_root / "capture_stream.py")]
         if self.frames:
             command.extend(["--frames", *(str(frame) for frame in self.frames)])
+        elif self.cdp_port > 0:
+            command.extend(["--cdp-port", str(self.cdp_port), "--cdp-host", self.cdp_host])
         wsl_command = [wsl, "--distribution", self.distro, "--exec"]
 
         def wsl_path(path):
@@ -199,7 +205,8 @@ class Simulation:
         capture_worker = threading.Thread(target=self.capture, args=(command,), daemon=True)
         capture_worker.start()
         if not self.frames:
-            threading.Thread(target=self.auto.run, args=(WindowsMouse,), daemon=True).start()
+            mouse_factory = (lambda: CdpMouse(self.cdp_port, self.cdp_host)) if self.cdp_port > 0 else WindowsMouse
+            threading.Thread(target=self.auto.run, args=(mouse_factory,), daemon=True).start()
 
         last_model = None
         last_snapshot = None
@@ -351,7 +358,7 @@ class Overlay:
         self.root = root
         self.simulation = simulation
         self.exit_with_source = exit_with_source
-        root.title("Maisoul · Mortal-S42")
+        root.title("Maisoul · Mortal-S42 (后台 CDP)" if simulation.cdp_port > 0 else "Maisoul · Mortal-S42")
         root.attributes("-topmost", True)
         self.width = max(352, round(root.winfo_fpixels("3.7i")))
         self.text_width = self.width - 32
@@ -367,7 +374,8 @@ class Overlay:
         self.margin.pack(fill=tk.BOTH, expand=True)
         title = tk.Frame(self.margin, bg=DARK)
         title.pack(fill=tk.X)
-        tk.Label(title, text="模型选择偏好", fg=WHITE, bg=DARK,
+        heading = "后台自动 · 模型偏好" if simulation.cdp_port > 0 else "模型选择偏好"
+        tk.Label(title, text=heading, fg=WHITE, bg=DARK,
                  font=("Microsoft YaHei UI", 12, "bold"), anchor="w").pack(side=tk.LEFT, fill=tk.X, expand=True)
         self.play_mode = tk.BooleanVar(root, value=False)
         modes = tk.Frame(title, bg=DARK)
@@ -587,12 +595,15 @@ def main():
     parser.add_argument("--distro", default="Ubuntu")
     parser.add_argument("--frames", type=Path, nargs="+")
     parser.add_argument("--log", type=Path)
+    parser.add_argument("--cdp-port", type=int, default=0, help="Enable background Edge/Chrome CDP mode on this port")
+    parser.add_argument("--cdp-host", default="127.0.0.1", help="CDP debug host (default: 127.0.0.1)")
     parser.add_argument("--exit-with-source", action="store_true")
     args = parser.parse_args()
     data = args.data_root or args.root / "profiles"
     capture_python = args.capture_python or Path(sys.executable).with_name("python.exe")
     weights = args.weights or args.root / "weights" / "s42-inference.pth"
-    simulation = Simulation(args.root, data, weights, capture_python, args.distro, args.frames, args.log)
+    simulation = Simulation(args.root, data, weights, capture_python, args.distro, args.frames, args.log,
+                            cdp_port=args.cdp_port, cdp_host=args.cdp_host)
     root = tk.Tk()
     window = Overlay(root, simulation, args.exit_with_source)
     if not root.attributes("-topmost"):

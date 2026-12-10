@@ -134,6 +134,56 @@ class ConfirmationTests(unittest.TestCase):
         self.feed(occluded)
         self.assertIsNone(self.confirmations.prompt)
 
+    def test_river_confirmation_resolves_when_questioned_tile_is_called_away(self):
+        hand = "1m 2m 3m 4m 6m 2p 3p 5pr 3s 5s 5s F F".split()
+        opening = {**gap_opening(hand), "dealer": "left"}
+        self.feed(opening)
+        unread_left = {
+            **opening, "status": "inconclusive", "checks": ["unread_tiles"], "remaining_tiles": 69,
+            "active_seat": "left", "reaction_prompt": True,
+            "rivers": {**opening["rivers"], "left": [{"pai": None, "riichi": False}]},
+        }
+        self.feed(unread_left)
+        self.assertIsNotNone(self.confirmations.prompt)
+        self.assertIn("上家第 1 张弃牌", self.confirmations.prompt["text"])
+
+        # We chi left's 1st discard (4p): left's river shrinks back to 0 tiles and tracker synchronizes.
+        after_chi = {
+            **opening, "remaining_tiles": 69, "active_seat": "self", "meld_counts": {"self": 1},
+            "hand": [tile for tile in hand if tile not in ("3p", "5pr")],
+            "melds": {
+                **opening["melds"],
+                "self": [{"type": "chi", "tiles": ["4p", "3p", "5pr"], "called": "4p", "called_idx": 0, "from": "left"}],
+            },
+        }
+        self.feed({**opening, "remaining_tiles": 69, "active_seat": "left", "rivers": rivers("", "", "", "4p")})
+        # Re-create pending prompt right before the call resolves on the post-call frame.
+        self.confirmations.pending = {
+            "target": ("river", "left", 0, ()), "text": "上家第 1 张弃牌是什么？",
+            "entry": "输入牌", "choices": [], "anchors": None, "id": 99,
+        }
+        self.feed(after_chi)
+        self.assertTrue(self.advice.tracker.synchronized)
+        self.assertIsNone(self.confirmations.prompt)
+
+    def test_settlement_clears_stale_confirmation_and_river_mismatch_skips_prompt(self):
+        opening = {**self.opening, "dealer": "left"}
+        self.feed(opening)
+        occluded = {
+            **opening, "status": "inconclusive", "checks": ["unread_tiles", "river_wall_mismatch"],
+            "remaining_tiles": 69, "rivers": {**opening["rivers"], "left": [{"pai": None, "riichi": False}]},
+        }
+        self.feed(occluded)
+        self.feed(occluded)
+        self.assertIsNone(self.confirmations.prompt)
+
+        unread = {**occluded, "checks": ["unread_tiles"]}
+        self.feed(unread)
+        self.feed(unread)
+        self.assertIsNotNone(self.confirmations.prompt)
+        self.feed({"status": "settlement", "source_hwnd": opening.get("source_hwnd", 0)})
+        self.assertIsNone(self.confirmations.prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

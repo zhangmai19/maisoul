@@ -36,6 +36,7 @@ __pycache__/
 .DS_Store
 Thumbs.db
 .venv-win/
+.edge-cdp-profile/
 !/profiles/reference-features.npz
 !/weights/s42-inference.pth
 /vendor/

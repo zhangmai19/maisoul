@@ -509,7 +509,21 @@ def visible_riichi_sticks(image):
     return seats
 
 
-def start_table_fields(image, number_bank, wind_bank, tesseract, pool, counters=COUNTERS, score_cache=None):
+def is_west_wind_symbol(symbol):
+    """Identify the closed top/bottom box silhouette of cyan '西' when not matched by '东'/'南'."""
+    if symbol is None:
+        return False
+    mean = float(symbol.mean())
+    if not (0.25 <= mean <= 0.85):
+        return False
+    bot_mean = float(symbol[-8:].mean())
+    bot_cov = float((symbol[-8:, 3:-3].max(axis=0) > 0.35).mean())
+    top_cov = float((symbol[:10, 2:-2].max(axis=0) > 0.35).mean())
+    return bot_mean >= 0.35 and bot_cov >= 0.80 and top_cov >= 0.75
+
+
+def start_table_fields(image, number_bank, wind_bank, tesseract, pool, counters=COUNTERS, score_cache=None,
+                       previous_round=None):
     scoreboard_pending = submit_scoreboard(image, tesseract, pool, cache=score_cache)
     fields = {}
     for key, (region, color, _) in counters.items():
@@ -519,15 +533,22 @@ def start_table_fields(image, number_bank, wind_bank, tesseract, pool, counters=
                for key, box in WHITE_COUNTERS.items() if fields[key] is None}
     if fields["kyoku"] is None:
         missing["kyoku"] = pool.submit(read_counter, image, counters["kyoku"][0], tesseract, color="cyan")
-    wind = match_symbol(normalized_symbol(image.crop(WIND_REGION), "cyan"), wind_bank, .18)
+    wind_symbol = normalized_symbol(image.crop(WIND_REGION), "cyan")
+    wind = match_symbol(wind_symbol, wind_bank, .18)
     fields["dealer"] = dominant_indicator(image, WIND_CORNERS, "red", .14)
     fields["active_seat"] = dominant_indicator(image, TURN_REGIONS, "gold", .19)
+    if (wind is None and wind_symbol is not None and fields["dealer"] is not None
+            and previous_round and previous_round[0]):
+        if previous_round[0].startswith("西"):
+            wind = "西"
+        elif previous_round[0] == "南4局" and fields["kyoku"] == 1 and fields["dealer"] != previous_round[2]:
+            wind = "西"
     early_round = f"{wind}{fields['kyoku']}局" if fields["kyoku"] in (1, 2, 3, 4) and wind is not None else None
-    return scoreboard_pending, fields, missing, wind, early_round
+    return scoreboard_pending, fields, missing, wind, early_round, wind_symbol
 
 
 def finish_table_fields(image, pending, tesseract, pool, score_cache=None):
-    scoreboard_pending, fields, missing, wind, _ = pending
+    scoreboard_pending, fields, missing, wind, _, wind_symbol = pending
     fields.update(collect_scoreboard(scoreboard_pending, cache=score_cache))
     fields.update({key: task.result() for key, task in missing.items()})
     raw_scores = fields["scores"]
@@ -537,6 +558,11 @@ def finish_table_fields(image, pending, tesseract, pool, score_cache=None):
                                   if score != raw_scores[seat]}
     if fields["kyoku"] not in (1, 2, 3, 4):
         fields["kyoku"] = None
+    if (wind is None and fields["kyoku"] is not None and fields["dealer"] is not None
+            and is_west_wind_symbol(wind_symbol)):
+        known_scores = [value for value in fields["scores"].values() if value is not None]
+        if len(known_scores) >= 3 and sum(known_scores) <= 130000:
+            wind = "西"
     fields["round"] = f"{wind}{fields['kyoku']}局" if fields["kyoku"] is not None and wind is not None else None
     return fields
 
@@ -592,6 +618,48 @@ def consistency_checks(result):
     return issues
 
 
+def reconcile_wall_and_rivers(result, previous_wall=None):
+    """Apply Mahjong wall conservation unidirectionally and detect occluded rivers.
+
+    Returns (invalidate_wall_cache, river_wall_mismatch).
+    - Missing wall or single-digit OCR drops (e.g. 42 -> 2) are repaired from river/meld totals
+      provided the inferred wall does not exceed previous_wall within the same round.
+    - When OCR wall is valid (>= 10) yet rivers imply a much higher wall (after_discard > wall + 2),
+      an animation/panel truncated a river row: preserve OCR wall and flag river_wall_mismatch.
+    """
+    kans = sum(group["type"] in {"ankan", "kakan", "daiminkan"}
+               for groups in result["melds"].values() for group in groups)
+    after_discard = 70 - sum(len(river) for river in result["rivers"].values()) - kans
+    wall = result.get("remaining_tiles")
+    if wall is not None and abs(wall - after_discard) <= 2:
+        return False, False
+    hand = result.get("hand") or ()
+    pending_draw = (bool(result.get("drawn_slot"))
+                    or len(hand) == 14 - 3 * len(result["melds"]["self"])
+                    or any(result["closed_tile_counts"].get(seat) == 14 - 3 * len(result["melds"][seat])
+                           for seat in result["melds"]))
+    inferred_wall = after_discard - int(pending_draw)
+    within_history = previous_wall is None or inferred_wall <= previous_wall
+    valid_inferred = 0 <= inferred_wall <= 70 and within_history
+    if wall is None:
+        if valid_inferred and not consistency_checks(result):
+            result["remaining_tiles"] = inferred_wall
+        return True, False
+    if wall < after_discard - 2:
+        # Single-digit wall OCR truncation (e.g. 42 -> 2, 41 -> 4, 47 -> 7).
+        if 0 <= wall < 10 and 10 <= inferred_wall <= 70 and str(wall) in str(inferred_wall) and within_history:
+            if previous_wall is not None or not consistency_checks(result):
+                result["remaining_tiles"] = inferred_wall
+                return True, False
+        # Otherwise rivers are truncated/occluded relative to wall OCR: never overwrite wall upward.
+        return True, True
+    # wall > after_discard + 2: wall OCR is spuriously high relative to visible rivers.
+    if valid_inferred and not consistency_checks(result):
+        result["remaining_tiles"] = inferred_wall
+        return True, False
+    return True, True
+
+
 def profile_symbols(data, field):
     return list(zip(data[f"{field}_labels"].tolist(), data[f"{field}_features"], strict=True))
 
@@ -636,6 +704,7 @@ class TableReader:
         self.meld_reader = MeldReader(templates)
         self.pool = ThreadPoolExecutor(max_workers=7)
         self.previous_round = None
+        self.previous_wall = None
         self.hand_cache = None
         self.river_cache = {}
         self.score_cache = {}
@@ -650,6 +719,7 @@ class TableReader:
     def reset(self):
         self.meld_reader.reset()
         self.previous_round = None
+        self.previous_wall = None
         self.hand_cache = None
         self.river_cache.clear()
         self.score_cache.clear()
@@ -674,7 +744,8 @@ class TableReader:
 
     def read(self, image, name=None):
         pending_table = start_table_fields(
-            image, self.numbers, self.winds, self.tesseract, self.pool, self.counters, score_cache=self.score_cache
+            image, self.numbers, self.winds, self.tesseract, self.pool, self.counters,
+            score_cache=self.score_cache, previous_round=self.previous_round,
         )
         early_fields, early_round = pending_table[1], pending_table[4]
         meld_state = None
@@ -691,6 +762,7 @@ class TableReader:
             if None not in early_key and early_key != self.previous_round:
                 self.meld_reader.reset()
                 self.previous_round = early_key
+                self.previous_wall = None
             meld_state = self.meld_reader.start_read(image, counts)
             dora = read_dora(image, self.templates)
             rivers = read_rivers(image, self.templates, self.river_cache)
@@ -720,6 +792,7 @@ class TableReader:
         if None not in round_key and round_key != self.previous_round:
             self.meld_reader.reset()
             self.previous_round = round_key
+            self.previous_wall = None
             if meld_state is not None:
                 self.meld_reader.finish_read(meld_state)
                 meld_state = None
@@ -729,33 +802,33 @@ class TableReader:
         if meld_state is None:
             meld_state = self.meld_reader.start_read(image, counts)
         result["rivers"] = rivers if rivers is not None else read_rivers(image, self.templates, self.river_cache)
+        if not any(result["rivers"].values()) and result.get("remaining_tiles") in (69, 70):
+            if self.previous_wall is not None and self.previous_wall < 60:
+                self.meld_reader.reset()
+                if meld_state is not None:
+                    self.meld_reader.finish_read(meld_state)
+                    meld_state = self.meld_reader.start_read(image, counts)
+            self.previous_wall = None
         result["dora_indicators"] = dora if dora is not None else read_dora(image, self.templates)
         result["melds"] = self.meld_reader.finish_read(meld_state)
         enforce_unique_red_fives(result)
         result["closed_tile_counts"] = read_closed_counts(
             image, result["melds"], result["active_seat"], result["hand"], result["drawn_slot"]
         )
-        # Validate wall-counter OCR against the Mahjong wall-conservation bound (e.g. 42 misread as 2).
-        kans = sum(group["type"] in {"ankan", "kakan", "daiminkan"}
-                   for groups in result["melds"].values() for group in groups)
-        after_discard = 70 - sum(len(river) for river in result["rivers"].values()) - kans
-        wall = result.get("remaining_tiles")
-        if 0 <= after_discard <= 70 and (wall is None or abs(wall - after_discard) > 2):
+        # Validate wall-counter OCR against Mahjong wall conservation without overwriting upward on river occlusion.
+        pop_wall, river_wall_mismatch = reconcile_wall_and_rivers(result, previous_wall=self.previous_wall)
+        if pop_wall:
             self.score_cache.pop("wall", None)
-            hand = result.get("hand") or ()
-            pending_draw = (bool(result.get("drawn_slot"))
-                            or len(hand) == 14 - 3 * len(result["melds"]["self"])
-                            or any(result["closed_tile_counts"].get(seat) == 14 - 3 * len(result["melds"][seat])
-                                   for seat in result["melds"]))
-            inferred_wall = after_discard - int(pending_draw)
-            if 0 <= inferred_wall <= 70 and not consistency_checks(result):
-                result["remaining_tiles"] = inferred_wall
         result["riichi"] = {seat: any(tile["riichi"] for tile in river)
                             for seat, river in result["rivers"].items()}
         result["riichi_stick_seats"] = visible_riichi_sticks(image) if table["riichi_sticks"] else []
         result["checks"] = consistency_checks(result)
+        if river_wall_mismatch and "river_wall_mismatch" not in result["checks"]:
+            result["checks"].append("river_wall_mismatch")
         if result["checks"]:
             result["status"] = "inconclusive"
+        elif result.get("remaining_tiles") is not None:
+            self.previous_wall = result["remaining_tiles"]
         return result
 
 

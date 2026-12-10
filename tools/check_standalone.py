@@ -23,7 +23,10 @@ REQUIRED_TILES = {f"{rank}{suit}" for rank in range(1, 10) for suit in "mps"} | 
 
 def check_imports(root=ROOT):
     if (root / ".git").exists() and shutil.which("git"):
-        files = subprocess.check_output(["git", "-C", str(root), "ls-files", "*.py"], text=True).splitlines()
+        files = subprocess.check_output(
+            ["git", "-C", str(root), "ls-files", "--cached", "--others", "--exclude-standard", "*.py"],
+            text=True,
+        ).splitlines()
     else:
         files = [str(path.relative_to(root)) for path in root.rglob("*.py")
                  if not any(part.startswith(".venv") or part == "vendor" for part in path.parts)]

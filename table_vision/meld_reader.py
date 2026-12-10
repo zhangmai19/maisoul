@@ -47,6 +47,7 @@ class CachedStrip:
     regions: tuple
     guard_box: tuple | None = None
     guard_pixels: np.ndarray | None = None
+    confirmed: bool = False
 
 
 def tracked_regions(groups):
@@ -442,7 +443,7 @@ class MeldReader:
         for seat, points in MELD_STRIPS.items():
             cached = self.cache.get(seat)
             expected = counts.get(seat) if counts is not None else None
-            if expected == 0 and (cached is None or not cached.reading.groups):
+            if expected == 0 and (cached is None or not cached.reading.groups or not cached.confirmed):
                 result[seat] = []
                 self.cache.pop(seat, None)
                 continue
@@ -453,31 +454,41 @@ class MeldReader:
                 groups = cached.reading.groups
                 count_matches = expected == len(groups)
                 if (expected is None or count_matches) and cached.pixels == pixels:
+                    if count_matches and not cached.confirmed:
+                        cached.confirmed = True
                     result[seat] = groups
                     continue
                 if count_matches and groups and same_tile_regions(strip, cached):
+                    if not cached.confirmed:
+                        cached.confirmed = True
                     result[seat] = groups
                     continue
                 if expected is None and same_tile_regions(strip, cached, check_guard=True):
                     result[seat] = groups
                     continue
             limit = expected if isinstance(expected, int) and 0 < expected <= 4 else 4
-            pending[seat] = (strip, pixels, self.pool.submit(read_worker, strip, seat, limit))
+            pending[seat] = (strip, pixels, expected, self.pool.submit(read_worker, strip, seat, limit))
         return result, pending
 
     def finish_read(self, state):
         result, pending = state
-        for seat, (strip, pixels, future) in pending.items():
+        for seat, (strip, pixels, expected, future) in pending.items():
             reading = future.result()
             cached = self.cache.get(seat)
-            # Melds within a round are monotonic; never overwrite a confirmed meld with fewer groups on a transient blur.
-            if cached is not None and len(reading.groups) < len(cached.reading.groups):
+            confirmed = expected is not None and len(reading.groups) == expected
+            # Preserve confirmed melds across transient blur drops, but never let a provisional
+            # (expected=None) animation hallucination lock out a subsequent count-confirmed reading.
+            if (cached is not None and cached.confirmed
+                    and len(reading.groups) < len(cached.reading.groups)
+                    and not confirmed):
                 result[seat] = cached.reading.groups
                 continue
             result[seat] = reading.groups
             guard_box = guard_region_for(strip, seat, reading)
             guard_pixels = np.asarray(strip.crop(guard_box), dtype=np.int16) if guard_box is not None else None
-            self.cache[seat] = CachedStrip(pixels, reading, region_pixels(strip, reading.regions), guard_box, guard_pixels)
+            self.cache[seat] = CachedStrip(
+                pixels, reading, region_pixels(strip, reading.regions), guard_box, guard_pixels, confirmed=confirmed
+            )
         return {seat: result[seat] for seat in MELD_STRIPS}
 
     def read(self, image, counts=None):

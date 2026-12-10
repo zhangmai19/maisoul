@@ -49,6 +49,9 @@ class Confirmations:
         if source and source != self.source:
             self.source = source
             self.reset(None)
+        if reading.get("status") == "settlement":
+            self.pending = self.seen = None
+            return
         if reading.get("status") not in {"visible", "inconclusive"}:
             return
         scope = (reading.get("round"), reading.get("honba"), reading.get("dealer"))
@@ -94,8 +97,12 @@ class Confirmations:
             _, seat, index, prefix = target
             river = reading.get("rivers", {}).get(seat, ())
             known = tracker.position.rivers[SEATS.index(seat)]
-            return (index < len(river) and index < len(known) and river[index].get("pai") == known[index][0]
-                    and all(tile in (None, entry.get("pai")) for tile, entry in zip(prefix, river)))
+            prefix_ok = all(tile in (None, entry.get("pai")) for tile, entry in zip(prefix, river))
+            if index < len(river) and index < len(known) and river[index].get("pai") == known[index][0]:
+                return prefix_ok
+            # If the questioned discard was called away (chi/pon/kan) and the tracker is synchronized,
+            # that slot no longer exists in the reconciled river.
+            return index >= len(known) and len(river) == len(known) and prefix_ok
         if kind == "drawn":
             return hand_anchor(reading) == target[1] and bool(reading.get("drawn"))
         if kind == "hand":
@@ -123,7 +130,7 @@ class Confirmations:
                 if issue:
                     return issue
 
-        if not reading.get("call_groups"):
+        if not reading.get("call_groups") and "river_wall_mismatch" not in reading.get("checks", ()):
             for seat, river in rivers.items():
                 for index, entry in enumerate(river):
                     prior = tracker.position.rivers[SEATS.index(seat)] if tracker.position else ()

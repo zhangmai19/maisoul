@@ -161,13 +161,19 @@ def action_buttons(image, references):
         for kind, mask in button_colors(area).items():
             for offset in (-18, 0, 18, 36):
                 body = mask[57:102, 122 + offset:168 + offset].mean()
-                if body >= .25:
+                above = mask[:18, 122 + offset:168 + offset].mean()
+                if body >= .25 and body >= above + .12:
                     fits.append((body, kind, offset))
         if fits:
             _, kind, offset = max(fits)
             buttons.append((kind, (cx + offset, cy + 5)))
     counts = Counter(kind for kind, _ in buttons)
-    return {kind: (px / image.width, py / image.height) for kind, (px, py) in buttons if counts[kind] == 1}
+    result = {kind: (px / image.width, py / image.height) for kind, (px, py) in buttons if counts[kind] == 1}
+    if set(result) <= {"none"} or any(count > 1 for count in counts.values()):
+        geom = button_geometry(image)
+        if geom:
+            return geom
+    return result
 
 
 def win_caption(image, point):

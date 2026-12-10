@@ -118,6 +118,17 @@ def repair_point_total(image, scores, sticks, tesseract, pool):
             expected = difference
             if 0 < expected <= 100000 and expected % 100 == 0:
                 return {**scores, zeros[0]: expected}
+        # If leading digits were clipped on a single seat (e.g. 28200 -> 700), accept point conservation
+        # only when an independent single-word OCR pass confirms the restored value.
+        if image is not None and pool is not None:
+            truncated = [seat for seat, value in scores.items() if 0 < value < 1000]
+            if len(truncated) == 1 and all(value >= 1000 for seat, value in scores.items() if seat != truncated[0]):
+                seat = truncated[0]
+                expected = scores[seat] + difference
+                if 1000 <= expected <= 100000 and expected % 100 == 0:
+                    reread = recognize_digits(prepare_digits(image, *SCORE_REGIONS[seat]), tesseract, mode="8")
+                    if reread == expected:
+                        return {**scores, seat: expected}
     return scores
 
 
