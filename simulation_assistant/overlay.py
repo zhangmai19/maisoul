@@ -53,6 +53,8 @@ class Simulation:
         self.distro = distro
         self.frames = frames
         self.log_path = log_path
+        self._log_file = None
+        self._log_lock = threading.Lock()
         self.stop = threading.Event()
         self.auto = AutoDiscard(self.stop)
         self.capture_done = threading.Event()
@@ -61,11 +63,18 @@ class Simulation:
         self.answers = queue.SimpleQueue()
         self.children = []
 
+    def _write_log(self, info):
+        if self.log_path is None:
+            return
+        with self._log_lock:
+            if self._log_file is None:
+                self._log_file = self.log_path.open("a", encoding="utf-8")
+            self._log_file.write(json.dumps(info, ensure_ascii=False) + "\n")
+            self._log_file.flush()
+
     def publish(self, info):
         self.messages.put(info)
-        if self.log_path is not None:
-            with self.log_path.open("a", encoding="utf-8") as output:
-                output.write(json.dumps(info, ensure_ascii=False) + "\n")
+        self._write_log(info)
 
     def spawn(self, args, **pipes):
         child = subprocess.Popen(args, creationflags=subprocess.CREATE_NO_WINDOW, **pipes)
@@ -144,6 +153,13 @@ class Simulation:
         for child in tuple(self.children):
             if child.poll() is None:
                 child.terminate()
+        with self._log_lock:
+            if self._log_file is not None:
+                try:
+                    self._log_file.close()
+                except OSError:
+                    pass
+                self._log_file = None
 
     def run_pipeline(self):
         script_root = Path(__file__).resolve().parent
@@ -171,7 +187,8 @@ class Simulation:
             wsl_command + ["test", "-x", wsl_venv], creationflags=subprocess.CREATE_NO_WINDOW,
             capture_output=True, timeout=15,
         ).returncode == 0
-        vision_command = wsl_command + ["env", "OMP_THREAD_LIMIT=1", "PYTHONDONTWRITEBYTECODE=1",
+        vision_command = wsl_command + ["env", "OMP_THREAD_LIMIT=1", "OPENBLAS_NUM_THREADS=1",
+                                       "PYTHONDONTWRITEBYTECODE=1",
                                        wsl_venv if venv_available else "python3", "-u", wsl_script, "--root", wsl_root,
                                        "--references", wsl_data]
         from mortal_advice import MortalAdvice
@@ -199,10 +216,7 @@ class Simulation:
                 last_model = events, candidates
                 return candidates
             except (ValueError, RuntimeError) as error:
-                if self.log_path:
-                    with self.log_path.open("a", encoding="utf-8") as output:
-                        output.write(json.dumps({"status": "等待可评估的出牌动作", "detail": str(error)},
-                                                ensure_ascii=False) + "\n")
+                self._write_log({"status": "等待可评估的出牌动作", "detail": str(error)})
                 return []
             finally:
                 model_ms += round((time.perf_counter() - started) * 1000)
@@ -242,8 +256,8 @@ class Simulation:
                 displayed_status = "推测副露 · 等待实际按钮"
             self.publish({"status": displayed_status, "options": [] if settlement else options,
                           "inferred_history": advice.tracker.inferred_history,
-                          "snapshot_advice": advice.snapshot_active,
-                          "estimated_reaction": advice.estimated_reaction,
+                          "snapshot_advice": False if settlement else advice.snapshot_active,
+                          "estimated_reaction": False if settlement else advice.estimated_reaction,
                           "captured_ns": captured,
                           "latency_ms": round((time.time_ns() - captured)/1e6) if captured else None,
                           "vision_ms": reading.get("vision_ms"), "advice_ms": advice_ms, "model_ms": model_ms,

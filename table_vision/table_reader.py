@@ -27,7 +27,7 @@ from meld_geometry import MELD_STRIPS, warp_meld_strip
 from meld_reader import MeldReader
 from river_geometry import (ROWS, SIZE, TILE_WIDTH, TILE_HEIGHT, face_fraction, face_profile, river_face_mask, tile_edge,
                             tinted_face_mask, upright_tile, warp_row)
-from scoreboard import ocr_digits, read_scoreboard, repair_point_total
+from scoreboard import collect_scoreboard, ocr_digits, read_scoreboard, repair_point_total, submit_scoreboard
 from tile_templates import FIVES, balance_tile_light, classify, five_color, glyph, template_bank, TemplateBank
 
 DORA_SLOTS = tuple((30 + index * 56, 49, 80 + index * 56, 125) for index in range(5))
@@ -343,6 +343,10 @@ def read_river_row(strip, templates, limit, *, lead, rotated, overlapped=False):
     return entries, rotated
 
 
+def same_crop_pixels(current, previous, *, tolerance=10):
+    return current.shape == previous.shape and int(np.max(np.abs(current - previous))) <= tolerance
+
+
 def read_rivers(image, templates, cache=None):
     def read_row(seat, index, strip, limit, rotated):
         if cache is None:
@@ -350,11 +354,16 @@ def read_rivers(image, templates, cache=None):
         key = (seat, index, limit, rotated)
         pixels = strip.tobytes()
         cached = cache.get(key)
-        if not cached or cached[0] != pixels:
-            row = read_river_row(strip, templates, limit, lead=12, rotated=rotated, overlapped=index > 0)
-            cache[key] = (pixels, row)
-        else:
-            row = cached[1]
+        if cached and cached[0] == pixels:
+            row = cached[2]
+            return [tile.copy() for tile in row[0]], row[1]
+        arr = np.asarray(strip, dtype=np.int16)
+        if (cached and cached[1] is not None and all(tile["pai"] is not None for tile in cached[2][0])
+                and same_crop_pixels(arr, cached[1], tolerance=10)):
+            row = cached[2]
+            return [tile.copy() for tile in row[0]], row[1]
+        row = read_river_row(strip, templates, limit, lead=12, rotated=rotated, overlapped=index > 0)
+        cache[key] = (pixels, arr, row)
         return [tile.copy() for tile in row[0]], row[1]
 
     rivers = {}
@@ -500,8 +509,9 @@ def visible_riichi_sticks(image):
     return seats
 
 
-def table_fields(image, number_bank, wind_bank, tesseract, pool, counters=COUNTERS):
-    fields = read_scoreboard(image, tesseract, pool)
+def start_table_fields(image, number_bank, wind_bank, tesseract, pool, counters=COUNTERS, score_cache=None):
+    scoreboard_pending = submit_scoreboard(image, tesseract, pool, cache=score_cache)
+    fields = {}
     for key, (region, color, _) in counters.items():
         cutoff = .14 if key in WHITE_COUNTERS else .20
         fields[key] = match_symbol(normalized_symbol(image.crop(region), color), number_bank[key], cutoff)
@@ -509,6 +519,16 @@ def table_fields(image, number_bank, wind_bank, tesseract, pool, counters=COUNTE
                for key, box in WHITE_COUNTERS.items() if fields[key] is None}
     if fields["kyoku"] is None:
         missing["kyoku"] = pool.submit(read_counter, image, counters["kyoku"][0], tesseract, color="cyan")
+    wind = match_symbol(normalized_symbol(image.crop(WIND_REGION), "cyan"), wind_bank, .18)
+    fields["dealer"] = dominant_indicator(image, WIND_CORNERS, "red", .14)
+    fields["active_seat"] = dominant_indicator(image, TURN_REGIONS, "gold", .19)
+    early_round = f"{wind}{fields['kyoku']}局" if fields["kyoku"] in (1, 2, 3, 4) and wind is not None else None
+    return scoreboard_pending, fields, missing, wind, early_round
+
+
+def finish_table_fields(image, pending, tesseract, pool, score_cache=None):
+    scoreboard_pending, fields, missing, wind, _ = pending
+    fields.update(collect_scoreboard(scoreboard_pending, cache=score_cache))
     fields.update({key: task.result() for key, task in missing.items()})
     raw_scores = fields["scores"]
     fields["scores"] = repair_point_total(image, raw_scores, fields["riichi_sticks"], tesseract, pool)
@@ -517,11 +537,33 @@ def table_fields(image, number_bank, wind_bank, tesseract, pool, counters=COUNTE
                                   if score != raw_scores[seat]}
     if fields["kyoku"] not in (1, 2, 3, 4):
         fields["kyoku"] = None
-    wind = match_symbol(normalized_symbol(image.crop(WIND_REGION), "cyan"), wind_bank, .18)
     fields["round"] = f"{wind}{fields['kyoku']}局" if fields["kyoku"] is not None and wind is not None else None
-    fields["dealer"] = dominant_indicator(image, WIND_CORNERS, "red", .14)
-    fields["active_seat"] = dominant_indicator(image, TURN_REGIONS, "gold", .19)
     return fields
+
+
+def table_fields(image, number_bank, wind_bank, tesseract, pool, counters=COUNTERS, score_cache=None):
+    pending = start_table_fields(image, number_bank, wind_bank, tesseract, pool, counters, score_cache=score_cache)
+    return finish_table_fields(image, pending, tesseract, pool, score_cache=score_cache)
+
+
+def enforce_unique_red_fives(result):
+    """In 4-player Mahjong Soul there is strictly one red five per suit (5mr/5pr/5sr)."""
+    anchored = set()
+    for tile in (*(result.get("hand") or ()), result.get("drawn"), *result.get("dora_indicators", ())):
+        if tile and tile.endswith("r"):
+            anchored.add(tile)
+    for melds in result.get("melds", {}).values():
+        for meld in melds:
+            for tile in meld["tiles"]:
+                if tile and tile.endswith("r"):
+                    anchored.add(tile)
+    if not anchored:
+        return
+    for river in result.get("rivers", {}).values():
+        for entry in river:
+            tile = entry.get("pai")
+            if tile in anchored:
+                entry["pai"] = tile[:-1]
 
 
 def consistency_checks(result):
@@ -592,10 +634,11 @@ class TableReader:
         if missing and not excluded:
             warnings.warn(f"校准缺少牌面样本 · {', '.join(sorted(missing))}", stacklevel=2)
         self.meld_reader = MeldReader(templates)
-        self.pool = ThreadPoolExecutor(max_workers=5)
+        self.pool = ThreadPoolExecutor(max_workers=7)
         self.previous_round = None
         self.hand_cache = None
         self.river_cache = {}
+        self.score_cache = {}
 
     def __enter__(self):
         return self
@@ -609,11 +652,54 @@ class TableReader:
         self.previous_round = None
         self.hand_cache = None
         self.river_cache.clear()
+        self.score_cache.clear()
+
+    def _read_hand_cached(self, image):
+        crop = image.crop((190, 940, 1890, 1069))
+        pixels = crop.tobytes()
+        if self.hand_cache is not None:
+            if self.hand_cache[0] == pixels:
+                return deepcopy(self.hand_cache[2])
+            arr = np.asarray(crop, dtype=np.int16)
+            cached_hand = self.hand_cache[2]
+            complete = (cached_hand.get("hand") and None not in cached_hand["hand"]
+                        and (not cached_hand.get("drawn_slot") or cached_hand.get("drawn") is not None))
+            if complete and same_crop_pixels(arr, self.hand_cache[1], tolerance=10):
+                return deepcopy(cached_hand)
+        else:
+            arr = np.asarray(crop, dtype=np.int16)
+        reading = read_hand(image, self.templates)
+        self.hand_cache = (pixels, arr, reading)
+        return deepcopy(reading)
 
     def read(self, image, name=None):
-        table = table_fields(image, self.numbers, self.winds, self.tesseract, self.pool, self.counters)
+        pending_table = start_table_fields(
+            image, self.numbers, self.winds, self.tesseract, self.pool, self.counters, score_cache=self.score_cache
+        )
+        early_fields, early_round = pending_table[1], pending_table[4]
+        meld_state = None
+        hand_reading = None
+        counts = None
+        dora = None
+        rivers = None
+
+        if early_round is not None:
+            # Overlap hand, river, and multiprocess meld reading with background Tesseract OCR.
+            hand_reading = self._read_hand_cached(image)
+            counts = infer_meld_counts(image, hand_reading["hand"], hand_reading["drawn_slot"])
+            early_key = (early_round, early_fields.get("honba"), early_fields.get("dealer"))
+            if None not in early_key and early_key != self.previous_round:
+                self.meld_reader.reset()
+                self.previous_round = early_key
+            meld_state = self.meld_reader.start_read(image, counts)
+            dora = read_dora(image, self.templates)
+            rivers = read_rivers(image, self.templates, self.river_cache)
+
+        table = finish_table_fields(image, pending_table, self.tesseract, self.pool, score_cache=self.score_cache)
         scores = table["scores"].values()
         if table["round"] is None and sum(value is not None for value in scores) < 3:
+            if meld_state is not None:
+                self.meld_reader.finish_read(meld_state)
             return {"image": name, "status": "unavailable", **table}
         table["riichi_sticks_ocr"] = table["riichi_sticks"]
         missing_scores = [seat for seat, value in table["scores"].items() if value is None]
@@ -627,22 +713,43 @@ class TableReader:
             if unpaid >= 0 and unpaid % 1000 == 0:
                 table["riichi_sticks"] = unpaid // 1000
         result = {"image": name, "status": "visible", **table}
-        hand_pixels = image.crop((190, 940, 1890, 1069)).tobytes()
-        if not self.hand_cache or self.hand_cache[0] != hand_pixels:
-            self.hand_cache = hand_pixels, read_hand(image, self.templates)
-        result.update(deepcopy(self.hand_cache[1]))
-        result["rivers"] = read_rivers(image, self.templates, self.river_cache)
-        result["dora_indicators"] = read_dora(image, self.templates)
+        if hand_reading is None:
+            hand_reading = self._read_hand_cached(image)
+        result.update(hand_reading)
         round_key = (table["round"], table["honba"], table["dealer"])
         if None not in round_key and round_key != self.previous_round:
             self.meld_reader.reset()
             self.previous_round = round_key
-        counts = infer_meld_counts(image, result["hand"], result["drawn_slot"])
+            if meld_state is not None:
+                self.meld_reader.finish_read(meld_state)
+                meld_state = None
+        if counts is None:
+            counts = infer_meld_counts(image, result["hand"], result["drawn_slot"])
         result["meld_counts"] = counts
-        result["melds"] = self.meld_reader.read(image, counts)
+        if meld_state is None:
+            meld_state = self.meld_reader.start_read(image, counts)
+        result["rivers"] = rivers if rivers is not None else read_rivers(image, self.templates, self.river_cache)
+        result["dora_indicators"] = dora if dora is not None else read_dora(image, self.templates)
+        result["melds"] = self.meld_reader.finish_read(meld_state)
+        enforce_unique_red_fives(result)
         result["closed_tile_counts"] = read_closed_counts(
             image, result["melds"], result["active_seat"], result["hand"], result["drawn_slot"]
         )
+        # Validate wall-counter OCR against the Mahjong wall-conservation bound (e.g. 42 misread as 2).
+        kans = sum(group["type"] in {"ankan", "kakan", "daiminkan"}
+                   for groups in result["melds"].values() for group in groups)
+        after_discard = 70 - sum(len(river) for river in result["rivers"].values()) - kans
+        wall = result.get("remaining_tiles")
+        if 0 <= after_discard <= 70 and (wall is None or abs(wall - after_discard) > 2):
+            self.score_cache.pop("wall", None)
+            hand = result.get("hand") or ()
+            pending_draw = (bool(result.get("drawn_slot"))
+                            or len(hand) == 14 - 3 * len(result["melds"]["self"])
+                            or any(result["closed_tile_counts"].get(seat) == 14 - 3 * len(result["melds"][seat])
+                                   for seat in result["melds"]))
+            inferred_wall = after_discard - int(pending_draw)
+            if 0 <= inferred_wall <= 70 and not consistency_checks(result):
+                result["remaining_tiles"] = inferred_wall
         result["riichi"] = {seat: any(tile["riichi"] for tile in river)
                             for seat, river in result["rivers"].items()}
         result["riichi_stick_seats"] = visible_riichi_sticks(image) if table["riichi_sticks"] else []
@@ -655,19 +762,21 @@ class TableReader:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("images", type=Path, nargs="+")
-    parser.add_argument("--references", type=Path, default=ROOT)
+    parser.add_argument("--references", type=Path, default=ROOT / "profiles")
     parser.add_argument("--tesseract", default=shutil.which("tesseract"))
     parser.add_argument("--exclude-replay", action="append", metavar="IMAGE_NAME", default=[],
                         help="Exclude all training images from the same replay as this named reference")
     args = parser.parse_args()
     if not args.tesseract:
         parser.error("Install Tesseract or pass --tesseract.")
-    labels = json.loads((args.references / "hand_labels.json").read_text(encoding="utf-8"))
-    missing = set(args.exclude_replay) - labels.keys()
-    if missing:
-        parser.error(f"Reference not found: {', '.join(sorted(missing))}")
-    replay_ids = {replay_identifier(name, labels[name]) for name in args.exclude_replay}
-    excluded = {name for name, spec in labels.items() if replay_identifier(name, spec) in replay_ids}
+    excluded = set()
+    if args.exclude_replay:
+        labels = json.loads((args.references / "hand_labels.json").read_text(encoding="utf-8"))
+        missing = set(args.exclude_replay) - labels.keys()
+        if missing:
+            parser.error(f"Reference not found: {', '.join(sorted(missing))}")
+        replay_ids = {replay_identifier(name, labels[name]) for name in args.exclude_replay}
+        excluded = {name for name, spec in labels.items() if replay_identifier(name, spec) in replay_ids}
     with TableReader(args.references, args.tesseract, excluded) as reader:
         for path in args.images:
             result = reader.read(open_frame(path), path.name)

@@ -419,6 +419,85 @@ class AdviceTests(unittest.TestCase):
         self.assertIn("prob", advice.update(cleared)[1][0])
         self.assertFalse(advice.snapshot_active)
 
+    def test_wall_conservation_invariant_prunes_impossible_remaining_immediately(self):
+        from round_tracker import View, opening_state
+
+        hand = "1m 2m 3m 4m 6m 7p 8p 1s 2s 4s F F C".split()
+        opening = gap_opening(hand)
+        goal_ok = View.from_reading({**opening, "remaining_tiles": 69, "drawn": "9m", "active_seat": "self"})
+        start, _ = opening_state(goal_ok, False)
+        goal_impossible = View.from_reading({**opening, "remaining_tiles": 65, "drawn": "9m", "active_seat": "self"})
+        with patch("round_tracker.possible_prefix") as prefix_check:
+            self.assertIsNone(reconcile(start, goal_impossible, infer_missing=True))
+            prefix_check.assert_not_called()
+
+    def test_open_meld_ignores_false_self_riichi_in_tracker_and_snapshot(self):
+        opening = gap_opening("1m 2m 3m 4m 6m 4p 6p 3s 4s 6s 7s 8s F".split())
+        advice = AdviceSession(choices, {})
+        advice.update(opening)
+        exposed = [{"type": "chi", "tiles": ["5m", "4m", "6m"], "from": "left", "called": "5m", "called_idx": 0},
+                   {"type": "chi", "tiles": ["5p", "4p", "6p"], "from": "left", "called": "5p", "called_idx": 0}]
+        open_hand = "1m 2m 3m 3s 4s 6s 7s".split()
+        # A false sideways tile in rivers["self"] must never mark an open hand as riichi.
+        false_riichi_river = [{"pai": "F", "riichi": True}, {"pai": "8s", "riichi": False}]
+        reading = {
+            **opening, "remaining_tiles": 66, "active_seat": "self",
+            "hand": open_hand, "drawn": "5sr", "drawn_slot": True,
+            "melds": {**opening["melds"], "self": exposed},
+            "rivers": {**opening["rivers"], "self": false_riichi_river},
+            "riichi": {"self": True},
+        }
+        names = {tile: tile for tile in (*open_hand, "5sr", "F", "8s", "5m", "4m", "6m", "5p", "4p", "6p")}
+        ranked = snapshot_discards(reading, names, lambda _b: [],
+                                   lambda _b, tile, **_kw: {"shanten": 0 if tile == "1m" else 1, "ukeire": 8})
+        self.assertEqual(len(ranked), 3)
+        self.assertEqual(ranked[0]["_tile"], "1m")
+
+        from round_tracker import View, confirmed_screen_riichi
+        self.assertNotIn("self", confirmed_screen_riichi(reading))
+        view = View.from_reading(reading)
+        self.assertFalse(any(flag for _, flag in view.rivers[0]))
+
+    def test_transient_opponent_meld_drop_reuses_confirmed_opponent_melds(self):
+        hand = "1m 2m 3m 4m 6m 7p 8p 1s 2s 4s F F C".split()
+        opening = gap_opening(hand)
+        advice = AdviceSession(lambda _h: [candidate("dahai", "切 九万", 100, "9m")], {})
+        advice.update(opening)
+        advice.update({**opening, "remaining_tiles": 69, "drawn": "9m", "active_seat": "self"})
+        advice.update({**opening, "remaining_tiles": 69, "rivers": rivers("9m", "", "", "")})
+        across_chi = [{"type": "chi", "tiles": ["5p", "3p", "4p"], "from": "right", "called": "5p", "called_idx": 0}]
+        with_meld = {**opening, "remaining_tiles": 68, "rivers": rivers("9m", "", "1p", ""),
+                     "melds": {**opening["melds"], "across": across_chi}}
+        self.assertEqual(advice.update(with_meld)[0], "等待你出牌")
+        self.assertTrue(advice.tracker.synchronized)
+        # Transient blur drops across's meld while meld_counts["across"] is None.
+        blurred = {**with_meld, "remaining_tiles": 67, "rivers": rivers("9m", "", "1p", "2p"),
+                   "melds": {**opening["melds"], "across": []},
+                   "meld_counts": {"self": 0, "right": 0, "across": None, "left": 0}}
+        self.assertEqual(advice.update(blurred)[0], "等待你出牌")
+        self.assertTrue(advice.tracker.synchronized)
+        self.assertEqual(len(advice.tracker.position.melds[2]), 1)
+
+    def test_closed_hand_ignores_earlier_false_sideways_when_sticks_confirmed_zero(self):
+        from round_tracker import View, confirmed_screen_riichi
+
+        hand = "1m 2m 3m 4m 6m 7p 8p 1s 2s 4s F F C".split()
+        opening = gap_opening(hand)
+        earlier_false = {
+            **opening, "remaining_tiles": 66, "riichi_sticks": 0, "riichi_sticks_ocr": 0,
+            "rivers": {**opening["rivers"], "self": [{"pai": "9m", "riichi": True}, {"pai": "1p", "riichi": False}]},
+            "riichi": {"self": True},
+        }
+        self.assertNotIn("self", confirmed_screen_riichi(earlier_false))
+        self.assertFalse(any(flag for _, flag in View.from_reading(earlier_false).rivers[0]))
+
+        latest_riichi = {
+            **earlier_false,
+            "rivers": {**opening["rivers"], "self": [{"pai": "9m", "riichi": False}, {"pai": "1p", "riichi": True}]},
+        }
+        self.assertIn("self", confirmed_screen_riichi(latest_riichi))
+        self.assertTrue(View.from_reading(latest_riichi).rivers[0][-1][1])
+
 
 if __name__ == "__main__":
     unittest.main()

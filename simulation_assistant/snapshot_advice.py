@@ -2,7 +2,7 @@
 
 from collections import Counter
 
-from round_tracker import SEATS, post_call_forbidden, post_call_turn
+from round_tracker import SEATS, post_call_forbidden, post_call_turn, self_sideways_plausible
 
 
 def screen_hand(reading):
@@ -41,7 +41,11 @@ def snapshot_discards(reading, tile_names, count_visible, discard_stats):
     own_melds = melds.get("self", ())
     if len(hand) != 14 - 3 * len(own_melds):
         return []
-    reached = reading.get("riichi", {}).get("self") or any(tile["riichi"] for tile in rivers.get("self", ()))
+    closed = all(group["type"] == "ankan" for group in own_melds)
+    reached = closed and (
+        self_sideways_plausible(reading)
+        or (bool(reading.get("riichi", {}).get("self")) and not (reading.get("riichi_sticks") == 0))
+    )
     legal = ({drawn} if drawn else set()) if reached else set(hand)
     if not drawn and own_melds:
         last = own_melds[-1]

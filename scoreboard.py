@@ -84,7 +84,7 @@ def one_digit_error(observed, expected):
 
 
 def repair_point_total(image, scores, sticks, tesseract, pool):
-    """Correct a single OCR digit only when the displayed ledger identifies it."""
+    """Correct a single OCR digit or out-of-range garble when the ledger identifies it."""
     if sticks is None or any(value is None for value in scores.values()):
         return scores
     observed_sum = sum(scores.values())
@@ -102,21 +102,68 @@ def repair_point_total(image, scores, sticks, tesseract, pool):
         candidates = {seat: value for seat, value in candidates.items() if jobs[seat].result() == value}
     if len(candidates) == 1:
         return {**scores, **candidates}
+    if not candidates:
+        # If OCR inserted/garbled multiple digits on a single seat (e.g. 21100 -> 217400),
+        # the 100,000-point conservation law uniquely determines that seat when the other three are in range.
+        out_of_range = [seat for seat, value in scores.items() if abs(value) > 100000]
+        if len(out_of_range) == 1:
+            seat = out_of_range[0]
+            expected = scores[seat] + difference
+            if -100000 < expected <= 100000 and expected % 100 == 0:
+                return {**scores, seat: expected}
+        # If a transient animation caused OCR to read only the trailing zero (e.g. 13500 -> 0)
+        # on a single seat while the other three are positive, restore it via point conservation.
+        zeros = [seat for seat, value in scores.items() if value == 0]
+        if len(zeros) == 1 and all(value > 0 for seat, value in scores.items() if seat != zeros[0]):
+            expected = difference
+            if 0 < expected <= 100000 and expected % 100 == 0:
+                return {**scores, zeros[0]: expected}
     return scores
 
 
-def read_scoreboard(image, tesseract, pool):
+def submit_scoreboard(image, tesseract, pool, cache=None):
     frame = image if image.mode == "RGB" else image.convert("RGB")
     if abs(frame.width / frame.height - REFERENCE_SIZE[0] / REFERENCE_SIZE[1]) > 0.015:
         raise ValueError("Use a full game screenshot in the calibrated 16:9 layout.")
     if frame.size != REFERENCE_SIZE:
         frame = frame.resize(REFERENCE_SIZE, Image.Resampling.BILINEAR)
-    futures = {
-        seat: pool.submit(recognize_digits, prepare_digits(frame, region, rotation), tesseract)
-        for seat, (region, rotation) in SCORE_REGIONS.items()
+
+    def submit_field(key, region, rotation, *, wall=False):
+        crop_arr = None
+        if cache is not None:
+            crop_arr = np.asarray(frame.crop(region), dtype=np.int16)
+            cached = cache.get(key)
+            if cached is not None and cached[1] is not None and cached[0].shape == crop_arr.shape:
+                if int(np.max(np.abs(crop_arr - cached[0]))) <= 12:
+                    return (crop_arr, cached[1], None)
+        future = pool.submit(recognize_digits, prepare_digits(frame, region, rotation, wall=wall), tesseract, wall=wall)
+        return (crop_arr, None, future)
+
+    seats = {seat: submit_field(seat, region, rotation) for seat, (region, rotation) in SCORE_REGIONS.items()}
+    wall = submit_field("wall", WALL_REGION, 0, wall=True)
+    return seats, wall
+
+
+def collect_scoreboard(pending, cache=None):
+    seats, wall = pending
+
+    def resolve(key, item):
+        crop_arr, cached_value, future = item
+        if future is None:
+            return cached_value
+        value = future.result()
+        if cache is not None and crop_arr is not None:
+            cache[key] = (crop_arr, value)
+        return value
+
+    return {
+        "scores": {seat: resolve(seat, item) for seat, item in seats.items()},
+        "remaining_tiles": resolve("wall", wall),
     }
-    wall = pool.submit(recognize_digits, prepare_digits(frame, WALL_REGION, 0, wall=True), tesseract, wall=True)
-    return {"scores": {seat: result.result() for seat, result in futures.items()}, "remaining_tiles": wall.result()}
+
+
+def read_scoreboard(image, tesseract, pool, cache=None):
+    return collect_scoreboard(submit_scoreboard(image, tesseract, pool, cache=cache), cache=cache)
 
 
 def main():

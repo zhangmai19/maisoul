@@ -113,9 +113,13 @@ def main():
                         own = response.get("drawn_slot") or response.get("active_seat") == "self" or after_call
                         if response.get("drawn_slot") or after_call:
                             controls = {kind: point for kind, point in controls.items() if kind not in {"chi", "pon"}}
+                        win_verified = confirmed_win_button(frame, controls, win_captions)
+                        if "hora" in controls and "none" not in controls and not win_verified:
+                            # A lone red patch on the table without Skip or a matching win caption is table art.
+                            controls = {kind: point for kind, point in controls.items() if kind != "hora"}
                         response["action_buttons"] = controls
                         response["auto_win_switch"] = auto_win_switch(frame)
-                        response["win_button_verified"] = confirmed_win_button(frame, controls, win_captions)
+                        response["win_button_verified"] = win_verified
                         response["reaction_prompt"] = (
                             bool(panel or {"chi", "pon", "kan", "hora", "none"} & controls.keys())
                             and not response.get("drawn_slot") and not after_call and "reach" not in controls

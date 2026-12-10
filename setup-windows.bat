@@ -8,8 +8,21 @@ nvidia-smi >nul 2>&1
 if not errorlevel 1 set "MAISOUL_TORCH_INDEX=https://download.pytorch.org/whl/cu130"
 
 :check_wsl
+where py >nul 2>&1
+if errorlevel 1 (
+    echo Python Launcher "py" was not found. Install Windows x64 Python 3.12 from python.org.
+    goto failed
+)
+py -3.12 -V >nul 2>&1
+if errorlevel 1 (
+    echo Windows x64 Python 3.12 was not found. Install Python 3.12 before running setup.
+    goto failed
+)
 wsl.exe --distribution "%MAISOUL_DISTRO%" --exec true
-if errorlevel 1 goto failed
+if errorlevel 1 (
+    echo WSL distribution "%MAISOUL_DISTRO%" is not ready. Install WSL Ubuntu or set MAISOUL_DISTRO.
+    goto failed
+)
 
 if not exist ".venv-win\tmp" mkdir ".venv-win\tmp"
 set "TEMP=%CD%\.venv-win\tmp"

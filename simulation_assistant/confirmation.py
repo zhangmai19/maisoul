@@ -123,19 +123,20 @@ class Confirmations:
                 if issue:
                     return issue
 
-        for seat, river in rivers.items():
-            for index, entry in enumerate(river):
-                prior = tracker.position.rivers[SEATS.index(seat)] if tracker.position else ()
-                old = prior[index][0] if index < len(prior) and tracker.key and tracker.key[:2] == self.scope[:2] else None
-                tile = entry["pai"]
-                uncertain = tile is None or (reading["status"] == "visible" and not tracker.synchronized and old and old != tile)
-                if uncertain:
-                    anchors = tuple(entry["pai"] for entry in river[:index])
-                    choices = [(self.tile_names.get(value, value), value) for value in dict.fromkeys((old, tile)) if value]
-                    issue = self.question(("river", seat, index, anchors), f"{SEAT_NAMES[seat]}第 {index + 1} 张弃牌是什么？",
-                                          "输入牌", choices)
-                    if issue:
-                        return issue
+        if not reading.get("call_groups"):
+            for seat, river in rivers.items():
+                for index, entry in enumerate(river):
+                    prior = tracker.position.rivers[SEATS.index(seat)] if tracker.position else ()
+                    old = prior[index][0] if index < len(prior) and tracker.key and tracker.key[:2] == self.scope[:2] else None
+                    tile = entry["pai"]
+                    uncertain = tile is None or (reading["status"] == "visible" and not tracker.synchronized and old and old != tile)
+                    if uncertain:
+                        anchors = tuple(entry["pai"] for entry in river[:index])
+                        choices = [(self.tile_names.get(value, value), value) for value in dict.fromkeys((old, tile)) if value]
+                        issue = self.question(("river", seat, index, anchors), f"{SEAT_NAMES[seat]}第 {index + 1} 张弃牌是什么？",
+                                              "输入牌", choices)
+                        if issue:
+                            return issue
 
         for seat, count in reading.get("meld_counts", {}).items():
             groups = reading.get("melds", {}).get(seat, ())

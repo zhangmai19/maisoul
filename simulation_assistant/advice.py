@@ -277,6 +277,11 @@ class AdviceSession:
         if status is not None:
             if not self.tracker.synchronized and self.options and discard_context_matches(reading, self.last_decision):
                 return "保留本次建议 · 等待牌面", self.options
+            if (not self.tracker.synchronized and self.last_decision and self.options
+                    and self.action_phase == "reaction" and reading.get("call_groups")
+                    and self.last_decision[0][:2] == round_key):
+                # The meld choice panel covers river tiles; preserve the confirmed Mortal reaction choice.
+                return "副露选择", self.options
             if verified and verified.phase == "reaction" and verified.actor != 0:
                 if self.last_decision == position and self.options:
                     return "副露选择", self.options

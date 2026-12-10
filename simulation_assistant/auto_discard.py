@@ -90,7 +90,8 @@ class Board:
         if choice.tsumogiri:
             if self.cards and self.drawn == choice.tile and self.cards[-1] == self.drawn:
                 index = len(self.cards) - 1
-            elif self.drawn is None and self.cards.count(choice.tile) == 1:
+            elif self.drawn is None and choice.tile in self.cards:
+                # Without a separated draw slot (e.g. post-call or sorted hand), all copies are identical.
                 index = self.cards.index(choice.tile)
             else:
                 return None
@@ -398,7 +399,15 @@ def make_observation(reading, advice, *, pending_confirmation, now, captured_now
             if observation.win_switch and observation.win_switch.on:
                 return replace(observation, blocked="客户端自动和牌已开启")
             return replace(observation, controls=control, action=win)
-        return replace(observation, blocked="等待核对和牌按钮")
+        phantom_win = (
+            "none" not in control.buttons
+            and not reading.get("win_button_verified")
+            and current_reading and tracker is not None and tracker.synchronized
+            and getattr(advice, "last_decision", None) == tracker.decision_position
+            and win_choice is None
+        )
+        if not phantom_win:
+            return replace(observation, blocked="等待核对和牌按钮")
     if advice is None or None in round_key or public_river is None:
         return replace(observation, blocked="缺少本局身份或本人牌河")
     observation = replace(observation, action=selected_button(reading, advice, control, own_turn, rivers,
@@ -568,12 +577,28 @@ class AutoDiscard:
         base = wanted[0].removesuffix("r")
         return bool(visible and len(visible) < 4 and all(tile.removesuffix("r") == base for tile in visible))
 
+    @staticmethod
+    def same_control_scope(before, current):
+        """Allow river tiles temporarily occluded by a chi/pon/kan choice panel."""
+        if len(before) != len(current):
+            return False
+        for old, new in zip(before[:-1], current[:-1]):
+            if old is not None and new is not None and old != new:
+                return False
+        old_river, new_river = before[-1], current[-1]
+        if old_river is None or new_river is None:
+            return True
+        return len(old_river) == len(new_river) and all(
+            a is None or b is None or a == b for a, b in zip(old_river, new_river)
+        )
+
     def follow_action(self, current):
         if self.pending_action is None:
             return None
         previous, clicked_at = self.pending_action
         before = previous.control
-        if (current is None or current.seen <= clicked_at + .10 or current.scope != before.scope[:-1]
+        if (current is None or current.seen <= clicked_at + .10
+                or not self.same_control_scope(before.scope[:-1], current.scope)
                 or current.frame_size != before.frame_size or previous.kind in current.buttons):
             return None
         if previous.reaches and before.boxes and current.buttons.keys() <= {"none"}:
@@ -704,8 +729,7 @@ class AutoDiscard:
                       and len(control.cards) < len(previous.control.cards))
             if called and observation.turn and control.scope[:4] == previous.control.scope[:4]:
                 self.urgent_turn = observation.turn
-            changed = any(before is not None and current is not None and before != current
-                          for before, current in zip(previous.control.scope[:-1], control.scope))
+            changed = not self.same_control_scope(previous.control.scope[:-1], control.scope)
             if now > clicked_at + 6 or called or changed:
                 self.pending_action = None
         follow = self.follow_action(control)

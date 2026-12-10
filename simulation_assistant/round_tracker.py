@@ -32,10 +32,33 @@ def post_call_forbidden(meld):
     return forbidden
 
 
+def open_meld_seats(reading):
+    """Seats whose menzen is broken by chi, pon, daiminkan, or kakan (ankan preserves menzen)."""
+    melds = reading.get("melds", {})
+    return {seat for seat, groups in melds.items()
+            if any(group.get("type") != "ankan" for group in groups)}
+
+
+def self_sideways_plausible(reading):
+    """On a closed hand with zero confirmed sticks, only the latest discard can still have its stick in flight."""
+    if "self" in open_meld_seats(reading):
+        return False
+    own_river = reading.get("rivers", {}).get("self", ())
+    sideways = [index for index, entry in enumerate(own_river) if entry.get("riichi")]
+    if not sideways:
+        return False
+    sticks = reading.get("riichi_sticks")
+    if sticks == 0 and stick_count_confirmed(reading):
+        return sideways == [len(own_river) - 1]
+    return True
+
+
 def confirmed_screen_riichi(reading):
+    open_seats = open_meld_seats(reading)
     physical = set(reading.get("riichi_stick_seats", ())) if (reading.get("riichi_sticks") or 0) > 0 else set()
-    sideways = {seat for seat, marked in reading.get("riichi", {}).items() if marked}
-    return (physical & sideways) | set(reading.get("manual_riichi", ())) | (sideways & {"self"})
+    sideways = {seat for seat, marked in reading.get("riichi", {}).items() if marked} - open_seats
+    own = {"self"} if ("self" in sideways and self_sideways_plausible(reading)) else set()
+    return ((physical & sideways) | set(reading.get("manual_riichi", ())) | own) - open_seats
 
 
 def riichi_payments(before, after, sticks_before, sticks_after):
@@ -123,7 +146,9 @@ class View:
         drawn = row.get("drawn")
         dora = tuple(row["dora_indicators"])
         melds = tuple(tuple(Meld.from_visible(m) for m in row["melds"][seat]) for seat in SEATS)
-        confirmed = confirmed_screen_riichi(row) | {"self"}
+        open_seats = open_meld_seats(row)
+        own_ok = {"self"} if self_sideways_plausible(row) else set()
+        confirmed = (confirmed_screen_riichi(row) | own_ok) - open_seats
         rivers = tuple(tuple((entry["pai"], entry["riichi"] and seat in confirmed) for entry in row["rivers"][seat])
                        for seat in SEATS)
         if (None in standing or not dora or None in dora or any(None in m.tiles for group in melds for m in group)
@@ -219,7 +244,16 @@ def needed_draws(position, goal):
     return tuple(needed.elements())
 
 
+def kan_count(melds):
+    return sum(m.kind in {"ankan", "kakan", "daiminkan"} for row in melds for m in row)
+
+
 def possible_prefix(position, goal):
+    if ((goal.remaining is not None and position.remaining < goal.remaining)
+            or position.sticks > goal.sticks
+            or len(position.dora) > len(goal.dora)
+            or any(score < target for score, target in zip(position.scores, goal.scores))):
+        return False
     for actor in range(4):
         current = position.rivers[actor]
         desired = goal.rivers[actor]
@@ -395,11 +429,25 @@ def reconcile(start, goal, *, infer_missing=False, default_tsumogiri=False):
     same_melds = start.melds == goal.melds
     if start.remaining < goal.remaining:
         return None
+    # Exact Mahjong conservation law: remaining + total_river_tiles + kans + (phase == "discard")
+    # is invariant across all legal tsumo, dahai, chi, pon, and kan transitions.
+    start_invariant = start.remaining + sum(map(len, start.rivers)) + kan_count(start.melds) + int(start.phase == "discard")
+    goal_base = goal.remaining + sum(map(len, goal.rivers)) + kan_count(goal.melds)
+    phase_bit = start_invariant - goal_base
+    if phase_bit not in (0, 1):
+        return None
+    if goal.reacting and phase_bit != 0:
+        return None
+    if goal.drawn is not None and phase_bit != 1:
+        return None
+
     recover_own_draws = same_melds or infer_missing
     require_unique = same_melds and not infer_missing
     frontier = [(start, ())]
+    visited = None if require_unique else {}
     solution = None
-    for _ in range(512):
+    budget = 512 if require_unique else 1024
+    for _ in range(budget):
         if not frontier:
             break
         current, events = frontier.pop()
@@ -413,6 +461,11 @@ def reconcile(start, goal, *, infer_missing=False, default_tsumogiri=False):
             elif solution[1] != events:
                 return None if require_unique else (*solution, True)
             continue
+        if visited is not None:
+            seen = visited.get(current, 0)
+            if seen >= 2:
+                continue
+            visited[current] = seen + 1
         if current.phase == "reaction":
             choices = reaction_steps(current, goal, recover_own_draws, infer_missing)
         elif current.phase == "discard":
@@ -536,10 +589,34 @@ def reuse_scores(row, position):
 
 
 def reuse_known_tiles(row, position):
+    groups = row.get("melds", {})
+    meld_counts = row.get("meld_counts", {})
+    repaired_melds = None
+    for actor, seat in enumerate(SEATS):
+        if actor == 0:
+            continue
+        known = position.melds[actor]
+        if not known or seat not in groups:
+            continue
+        try:
+            visible = tuple(Meld.from_visible(group) for group in groups[seat])
+        except (KeyError, ValueError, TypeError):
+            continue
+        expected = meld_counts.get(seat)
+        ordered_known = iter(known)
+        if (len(visible) < len(known) and expected in (None, len(known))
+                and all(any(group.matches(prior) for prior in ordered_known) for group in visible)):
+            if repaired_melds is None:
+                repaired_melds = dict(groups)
+            repaired_melds[seat] = [group.visible() for group in known]
+    if repaired_melds is not None:
+        row = {**row, "melds": repaired_melds}
+        refresh_checks(row)
+        groups = repaired_melds
+
     checks = set(row.get("checks", ()))
     if not checks or not checks <= {"unread_tiles", "more_than_four_copies"}:
         return row
-    groups = row.get("melds", {})
     if any(len(groups.get(seat, ())) != len(position.melds[actor]) for actor, seat in enumerate(SEATS)):
         return row
     rivers = {}

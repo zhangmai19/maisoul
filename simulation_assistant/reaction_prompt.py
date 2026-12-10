@@ -1,6 +1,7 @@
 """Recognize the action controls and selection rows in the calibrated view."""
 
 from collections import Counter
+from functools import lru_cache
 
 import numpy as np
 from PIL import Image
@@ -41,14 +42,21 @@ def skip_reference(image):
     return button_ink(image.crop(BUTTON_BOX))
 
 
+@lru_cache(maxsize=16)
+def _skip_reference_fft(shape, data, target_shape):
+    reference = np.frombuffer(data, dtype=bool).reshape(shape)
+    return np.fft.rfft2(reference, s=target_shape, axes=(0, 1)).conj(), int(np.count_nonzero(reference))
+
+
 def find_skip(image, reference):
     ink = button_ink(image.crop(ACTION_BAR))
     height, width = reference.shape
-    reference_size = np.count_nonzero(reference)
-    if not reference_size or not ink.any():
+    if not ink.any():
         return None
-    overlap = np.fft.irfft2(np.fft.rfft2(ink) * np.fft.rfft2(reference, s=ink.shape, axes=(0, 1)).conj(),
-                            s=ink.shape, axes=(0, 1))
+    ref_fft, reference_size = _skip_reference_fft(reference.shape, reference.astype(bool, copy=False).tobytes(), ink.shape)
+    if not reference_size:
+        return None
+    overlap = np.fft.irfft2(np.fft.rfft2(ink) * ref_fft, s=ink.shape, axes=(0, 1))
     shared = overlap[:ink.shape[0] - height + 1, :ink.shape[1] - width + 1]
     integral = np.pad(ink.cumsum(axis=0).cumsum(axis=1), ((1, 0), (1, 0)))
     window = integral[height:, width:] - integral[:-height, width:] - integral[height:, :-width] + integral[:-height, :-width]
@@ -85,7 +93,8 @@ def button_geometry(image):
     left, top, right, bottom = CONTROL_AREA
     area = np.asarray(image.crop(CONTROL_AREA), dtype=np.int16)
     r, g, b = area.transpose(2, 0, 1)
-    neutral = ((np.ptp(area, axis=2) < 27) & (area.mean(axis=2) >= 55) & (area.mean(axis=2) <= 135))
+    sum3 = r + g + b
+    neutral = (np.ptp(area, axis=2) < 27) & (sum3 >= 165) & (sum3 <= 405)
     light = ((r >= 142) & (g >= 123) & (b >= 92)) | ((g > 161) & (g - r > 16)) | ((r > 165) & (b > 137))
 
     def integral(mask):
@@ -94,8 +103,8 @@ def button_geometry(image):
     bright = integral(light)
     shapes = {kind: integral(mask) for kind, mask in {**button_colors(area), "none": neutral}.items()}
     best = {}
+    yy, xx = np.meshgrid(np.arange(662, 867, 4) - top, np.arange(624, 1381, 6) - left, indexing="ij")
     for scale in (.77, .88, 1., 1.12):
-        yy, xx = np.meshgrid(np.arange(662, 867, 4) - top, np.arange(624, 1381, 6) - left, indexing="ij")
 
         def density(table, offsets):
             x0, y0, x1, y1 = (round(scale * value) for value in offsets)
@@ -131,9 +140,7 @@ def button_geometry(image):
         if any(abs(point[0] - px) < 135 and abs(point[1] - py) < 64 for px, py in buttons.values()):
             continue
         buttons[kind] = point
-    if "none" not in buttons:
-        buttons.pop("reach", None)
-    if not buttons.keys() - {"none"}:
+    if "none" not in buttons or not buttons.keys() - {"none"}:
         return {}
     return {kind: (px / image.width, py / image.height) for kind, (px, py) in buttons.items()}
 

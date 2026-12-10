@@ -916,6 +916,92 @@ class AutoDiscardTests(unittest.TestCase):
         self.assertEqual(auto.follow_action(replace(control, groups=alternatives)).target, (.78, .77))
         self.assertIsNone(auto.follow_action(replace(control, groups=(*control.groups, (["4s", "5s"], (.88, .77))))))
 
+    def test_chi_choice_panel_occluding_river_keeps_pending_action_and_clicks_group(self):
+        hand = "1m 2m 3m 4m 6m 2p 3p 4p 3s 4s 5s 6s F".split()
+        opening = {**gap_opening(hand), "dealer": "self"}
+        chi_choice = candidate("chi", "吃", 82.1, "5s", ("3s", "4s"))
+        chi_choice["mjai"].update(actor=0, target=3)
+        advice = AdviceSession(
+            lambda history: [chi_choice, candidate("none", "跳过", 17.7)]
+            if history[-1]["type"] == "dahai" and history[-1]["actor"] == 3
+            else [candidate("dahai", "切 1m", 95, "1m")],
+            {},
+            evaluate_snapshot=lambda _r: [{"label": "跳过", "detail": "可选"}],
+        )
+        advice.update(opening)
+        advice.update({**opening, "remaining_tiles": 69, "drawn": "1m", "drawn_slot": True, "active_seat": "self"})
+        after_own = {**opening, "remaining_tiles": 69, "rivers": rivers("1m", "", "", "")}
+        advice.update(after_own)
+        advice.update({**opening, "remaining_tiles": 68, "rivers": rivers("1m", "9p", "", "")})
+        advice.update({**opening, "remaining_tiles": 67, "rivers": rivers("1m", "9p", "9s", "")})
+        prompt_frame = {
+            **opening, "remaining_tiles": 66, "captured_ns": 10**9, "frame_size": (1920, 1080),
+            "active_seat": "left", "reaction_prompt": True, "rivers": rivers("1m", "9p", "9s", "5s"),
+            "action_buttons": {"chi": (.53, .76), "none": (.68, .76)},
+        }
+        status, options = advice.update(prompt_frame)
+        self.assertEqual(status, "副露选择")
+        self.assertFalse(advice.snapshot_active)
+
+        clock = SimulatedClock()
+        mouse = SimulatedMouse(clock)
+        auto = AutoDiscard(clock, clock=clock)
+        auto.enabled.set()
+        obs1 = make_observation(prompt_frame, advice, pending_confirmation=False, now=0, captured_now=10**9)
+        auto.update(obs1)
+        plan1 = auto.next_plan(0)
+        self.assertIsInstance(plan1, ButtonPlan)
+        self.assertEqual(plan1.action.kind, "chi")
+        self.assertTrue(auto.execute(plan1, mouse))
+        auto.pending_action = (plan1.action, clock.now)
+
+        # Choice panel opens and occludes our own river tile to None.
+        panel_rivers = {**rivers("1m", "9p", "9s", "5s"), "self": [{"pai": None, "riichi": False}]}
+        panel_frame = {
+            **prompt_frame, "captured_ns": 2 * 10**9, "status": "inconclusive", "checks": ["unread_tiles"],
+            "rivers": panel_rivers, "action_buttons": {},
+            "call_groups": ((("3s", "4s"), (.60, .77)), (("4s", "6s"), (.73, .77))),
+        }
+        status2, options2 = advice.update(panel_frame)
+        self.assertEqual(status2, "副露选择")
+        self.assertFalse(advice.snapshot_active)
+        self.assertEqual(options2, options)
+        clock.now = 1.0
+        obs2 = make_observation(panel_frame, advice, pending_confirmation=False, now=1.0, captured_now=2 * 10**9)
+        auto.update(obs2)
+        plan2 = auto.next_plan(1.0)
+        self.assertIsInstance(plan2, ButtonPlan)
+        self.assertTrue(plan2.action.follows)
+        self.assertEqual(plan2.action.target, (.60, .77))
+
+    def test_duplicate_tile_with_tsumogiri_and_no_draw_slot_is_clickable(self):
+        board = replace(
+            board_for_test(),
+            cards=("3p", "8s", "8s", "4s", "5s", "6s", "7s", "9s"),
+            boxes=tuple((200 + i * 90, 945, 275 + i * 90, 1065) for i in range(8)),
+            drawn=None,
+            choices=(Discard("8s", 51.8, tsumogiri=True), Discard("3p", 48.2, tsumogiri=False)),
+        )
+        self.assertIsNotNone(board.point(board.choices[0]))
+
+    def test_phantom_hora_without_skip_or_legal_win_does_not_freeze_discard(self):
+        hand = "1m 2m 3m 4m 6m 7p 8p 1s 2s 4s F F C".split()
+        opening = gap_opening(hand)
+        advice = AdviceSession(lambda _h: [candidate("dahai", "切 二万", 93.6, "2m")], {})
+        advice.update(opening)
+        turn = {
+            **opening, "remaining_tiles": 69, "captured_ns": 10**9, "frame_size": (1920, 1080),
+            "active_seat": "self", "drawn": "9m", "drawn_slot": True,
+            "hand_reference_size": (1920, 1080),
+            "hand_boxes": [(200 + i * 90, 945, 275 + i * 90, 1065) for i in range(14)],
+            "action_buttons": {"hora": (.53, .77)}, "win_button_verified": False,
+        }
+        self.assertEqual(advice.update(turn)[0], "你的出牌回合")
+        obs = make_observation(turn, advice, pending_confirmation=False, now=0, captured_now=10**9)
+        self.assertIsNone(obs.blocked)
+        self.assertIsNotNone(obs.board)
+        self.assertEqual(obs.board.choices[0].tile, "2m")
+
 
 if __name__ == '__main__':
     unittest.main()

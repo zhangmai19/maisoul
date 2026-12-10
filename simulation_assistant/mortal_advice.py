@@ -109,7 +109,8 @@ def describe(index, state, actor, last, reacting, kan_tile):
     if index < len(ACTION_TILES):
         tile = ACTION_TILES[index]
         return f"切 {TILE_CN[tile]} ({tile})", {
-            "type": "dahai", "actor": actor, "pai": tile, "tsumogiri": tile == state.last_self_tsumo()}
+            "type": "dahai", "actor": actor, "pai": tile,
+            "tsumogiri": last["type"] == "tsumo" and last.get("actor") == actor and tile == state.last_self_tsumo()}
     if index == REACH:
         return "立直", {"type": "reach", "actor": actor}
     if index == HORA:

@@ -121,6 +121,19 @@ class ConfirmationTests(unittest.TestCase):
         group = self.confirmations.apply(with_meld)["melds"]["right"][0]
         self.assertEqual((group["type"], group["tiles"], group["from"]), ("pon", ["5p"] * 3, "self"))
 
+    def test_choice_panel_occluding_river_does_not_trigger_river_confirmation(self):
+        self.feed(self.opening)
+        self.feed({**self.opening, "remaining_tiles": 69, "drawn": "9m", "active_seat": "self"})
+        self.feed({**self.opening, "remaining_tiles": 69, "rivers": rivers("9m", "", "", "")})
+        occluded = {
+            **self.opening, "remaining_tiles": 66, "status": "inconclusive", "checks": ["unread_tiles"],
+            "reaction_prompt": True, "call_groups": ((("3s", "4s"), (.60, .77)),),
+            "rivers": {**rivers("9m", "1p", "2p", "5s"), "self": [{"pai": None, "riichi": False}]},
+        }
+        self.feed(occluded)
+        self.feed(occluded)
+        self.assertIsNone(self.confirmations.prompt)
+
 
 if __name__ == "__main__":
     unittest.main()
